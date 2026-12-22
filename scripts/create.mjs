@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 从一个已验证的模板起一个新插件 —— 不可变部分照抄，身份三处自动改掉。
 //
-//   npx --yes github:MYCF711/magpie-plugin-scaffold#v0.3.15 create \
+//   npx --yes github:MYCF711/magpie-plugin-scaffold#v0.1.0 create \
 //     --dir my-plugin --provider huawei --name "华为云 HUAWEI" --package huawei-auth \
 //     --base https://api.huawei.example/v1
 //
@@ -208,7 +208,7 @@ function main() {
   // ③ 请求头里那个模板占位名
   const indexPath = join(target, "index.mjs")
   const indexSource = readFileSync(indexPath, "utf8")
-  writeFileSync(indexPath, indexSource.replaceAll("x-xxx-session", `x-${provider}-session`))
+  writeFileSync(indexPath, indexSource.replaceAll("x-capy-session", `x-${provider}-session`))
 
   // ④ 派生插件不需要模板自己的「采用路径」测试 —— 它测的是模板的 bin 与 Action
   rmSync(join(target, "tests", "adoption.test.mjs"), { force: true })

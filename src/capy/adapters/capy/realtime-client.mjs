@@ -1,0 +1,452 @@
+import { CapyError, mapUpstream } from "../../domain/errors.mjs";
+import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "./endpoints.mjs";
+import { UA } from "./client-version.mjs";
+
+const JAM_ONLY_TABLES = ["ledger", "machine", "machine_backing", "mobile_session"];
+const CONNECT_TIMEOUT_MS = 5000;
+const PING_INTERVAL_MS = 15000;
+const PONG_TIMEOUT_MS = 10000;
+const SETTLE_MS = 1500;
+const AUTH_RENEW_FALLBACK_MS = 45000;
+const UNAVAILABLE_BACKOFF_MS = 60000;
+
+export class RealtimeUnavailableError extends Error {
+  constructor(message, options = {}) {
+    super(message, { cause: options.cause });
+    this.name = "RealtimeUnavailableError";
+    this.code = options.code ?? "realtime_unavailable";
+  }
+}
+
+function jwtExpMs(token) {
+  const parts = String(token ?? "").split(".");
+  if (parts.length < 2)
+    return 0;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const exp = Number(payload?.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function mapProviderError(event) {
+  const code = typeof event.code === "string" ? event.code : "";
+  const message = typeof event.message === "string" && event.message.trim()
+    ? event.message.trim()
+    : "Capy 实时流返回错误";
+  const status = Number(event.status);
+  const body = { _tag: code, code, message };
+  let mapped;
+  if (Number.isFinite(status) && status >= 400 && status <= 599)
+    mapped = mapUpstream(status, body, message);
+  else if (/rate/iu.test(code))
+    mapped = mapUpstream(429, body, message);
+  else if (/auth|unauthor/iu.test(code))
+    mapped = mapUpstream(401, body, message);
+  else if (/forbidden/iu.test(code))
+    mapped = mapUpstream(403, body, message);
+  else if (/quota|credit/iu.test(code))
+    mapped = mapUpstream(402, body, message);
+  else if (/model/iu.test(code))
+    mapped = mapUpstream(404, body, message);
+  else
+    mapped = new CapyError("upstream_error", message, { status: 502, detail: code });
+  if (event.retryable === true && !mapped.retryable)
+    return new CapyError(mapped.kind, mapped.message, { status: mapped.status, retryable: true, detail: mapped.detail });
+  return mapped;
+}
+
+function decodeMessage(data) {
+  if (typeof data === "string")
+    return data;
+  if (data instanceof ArrayBuffer)
+    return new TextDecoder().decode(new Uint8Array(data));
+  if (ArrayBuffer.isView(data))
+    return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  return "";
+}
+
+export class RealtimeClient {
+  WebSocketImpl;
+  url;
+  connectTimeoutMs;
+  pingIntervalMs;
+  pongTimeoutMs;
+  settleMs;
+  unavailableUntil = 0;
+  constructor(options = {}) {
+    this.WebSocketImpl = options.WebSocketImpl ?? globalThis.WebSocket;
+    this.url = options.url ?? CAPY_REALTIME;
+    this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
+    this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? PING_INTERVAL_MS);
+    this.pongTimeoutMs = Math.max(100, options.pongTimeoutMs ?? PONG_TIMEOUT_MS);
+    this.settleMs = Math.max(1, options.settleMs ?? SETTLE_MS);
+  }
+
+  async* stream(options) {
+    const { token, refreshToken, jamId, signal } = options;
+    if (Date.now() < this.unavailableUntil)
+      throw new RealtimeUnavailableError("Capy 实时连接暂时不可用");
+    const Impl = this.WebSocketImpl;
+    if (typeof Impl !== "function")
+      throw new RealtimeUnavailableError("当前运行时没有 WebSocket");
+    let ws;
+    try {
+      ws = new Impl(this.url, {
+        headers: {
+          origin: CAPY_APP_ORIGIN,
+          "user-agent": UA
+        }
+      });
+    } catch (error) {
+      this.noteUnavailable();
+      throw new RealtimeUnavailableError("连接 Capy 实时通道失败", { cause: error });
+    }
+    ws.binaryType = "arraybuffer";
+    const queue = [];
+    let pendingResolve = null;
+    let pendingReject = null;
+    let closed = false;
+    let opened = false;
+    let subscribed = false;
+    let emitted = false;
+    let settled = false;
+    let lastToken = token;
+    let connectTimer = null;
+    let pingTimer = null;
+    let pongTimer = null;
+    let authTimer = null;
+    let settleTimer = null;
+    let abortListener = null;
+
+    const cleanup = () => {
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (pongTimer !== null) {
+        clearTimeout(pongTimer);
+        pongTimer = null;
+      }
+      if (authTimer !== null) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (abortListener && signal) {
+        signal.removeEventListener("abort", abortListener);
+        abortListener = null;
+      }
+    };
+    const closeSocket = () => {
+      try {
+        ws.close(1000, "realtime done");
+      } catch {}
+    };
+    const push = (value) => {
+      if (closed)
+        return;
+      if (pendingResolve) {
+        const resolve = pendingResolve;
+        pendingResolve = null;
+        pendingReject = null;
+        resolve({ value, done: false });
+        return;
+      }
+      queue.push({ value });
+    };
+    const fail = (error) => {
+      if (closed)
+        return;
+      closed = true;
+      cleanup();
+      if (pendingReject) {
+        const reject = pendingReject;
+        pendingResolve = null;
+        pendingReject = null;
+        reject(error);
+        return;
+      }
+      queue.push({ error });
+    };
+    const finish = (value) => {
+      if (closed)
+        return;
+      if (value)
+        push(value);
+      closed = true;
+      cleanup();
+      closeSocket();
+    };
+    const next = () => {
+      if (queue.length > 0) {
+        const item = queue.shift();
+        if (item.error)
+          return Promise.reject(item.error);
+        return Promise.resolve({ value: item.value, done: false });
+      }
+      if (closed)
+        return Promise.resolve({ value: undefined, done: true });
+      return new Promise((resolve, reject) => {
+        pendingResolve = resolve;
+        pendingReject = reject;
+      });
+    };
+    const send = (frame) => {
+      if (ws.readyState !== 1)
+        return false;
+      try {
+        ws.send(JSON.stringify(frame));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const clearSettle = () => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    };
+    const scheduleSettle = () => {
+      if (settleTimer !== null || closed)
+        return;
+      settleTimer = setTimeout(() => {
+        settleTimer = null;
+        if (closed)
+          return;
+        finish({ type: "done" });
+      }, this.settleMs);
+      settleTimer.unref?.();
+    };
+    const scheduleAuth = (currentToken) => {
+      if (authTimer !== null) {
+        clearTimeout(authTimer);
+        authTimer = null;
+      }
+      if (closed)
+        return;
+      const exp = jwtExpMs(currentToken);
+      const delay = exp > 0
+        ? Math.max(10000, exp - Date.now() - 5000)
+        : AUTH_RENEW_FALLBACK_MS;
+      authTimer = setTimeout(async () => {
+        authTimer = null;
+        if (closed)
+          return;
+        try {
+          const nextToken = await refreshToken?.();
+          if (closed)
+            return;
+          if (nextToken && nextToken !== lastToken) {
+            lastToken = nextToken;
+            send({ type: "auth", token: nextToken });
+          }
+          scheduleAuth(lastToken);
+        } catch {
+          scheduleAuth(lastToken);
+        }
+      }, delay);
+      authTimer.unref?.();
+    };
+    const startHeartbeat = () => {
+      if (pingTimer !== null)
+        return;
+      pingTimer = setInterval(() => {
+        if (closed || pongTimer !== null)
+          return;
+        send({ type: "ping", sentAt: Date.now() });
+        pongTimer = setTimeout(() => {
+          pongTimer = null;
+          if (closed)
+            return;
+          this.noteUnavailable();
+          fail(new RealtimeUnavailableError("Capy 实时连接心跳超时"));
+          closeSocket();
+        }, this.pongTimeoutMs);
+        pongTimer.unref?.();
+      }, this.pingIntervalMs);
+      pingTimer.unref?.();
+    };
+    const handleDelta = (delta) => {
+      if (!delta || typeof delta !== "object" || Array.isArray(delta))
+        return;
+      const type = typeof delta.type === "string" ? delta.type : "";
+      if (type === "llm-event") {
+        clearSettle();
+        const event = delta.event;
+        if (!event || typeof event !== "object" || Array.isArray(event))
+          return;
+        if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
+          emitted = true;
+          this.unavailableUntil = 0;
+          push({ type: "delta", text: event.text });
+          return;
+        }
+        if (event.type === "provider-error") {
+          push({ type: "error", error: mapProviderError(event) });
+          finish();
+          return;
+        }
+        return;
+      }
+      if (type === "run-end") {
+        clearSettle();
+        const status = typeof delta.status === "string" ? delta.status : "";
+        if (status === "failed") {
+          push({ type: "failed" });
+          finish();
+          return;
+        }
+        if (status === "done" || status === "idle") {
+          finish({ type: "done" });
+          return;
+        }
+        return;
+      }
+      if (type === "turn-end") {
+        clearSettle();
+        if (delta.outcome === "aborted") {
+          push({ type: "error", error: new CapyError("upstream_unavailable", "Capy 线程被中止") });
+          finish();
+          return;
+        }
+        if (delta.outcome === "settled") {
+          settled = true;
+          scheduleSettle();
+        }
+        return;
+      }
+      if (type === "turn-start" || type === "run-start")
+        clearSettle();
+    };
+    const handleMessage = (raw) => {
+      let frame;
+      try {
+        frame = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== "object" || Array.isArray(frame))
+        return;
+      const type = typeof frame.type === "string" ? frame.type : "";
+      if (type === "pong") {
+        if (pongTimer !== null) {
+          clearTimeout(pongTimer);
+          pongTimer = null;
+        }
+        return;
+      }
+      if (type === "subscribed") {
+        subscribed = true;
+        this.unavailableUntil = 0;
+        return;
+      }
+      if (type === "delta") {
+        if (frame.jamId === jamId)
+          handleDelta(frame.delta);
+        return;
+      }
+      if (type === "error") {
+        push({ type: "error", error: mapProviderError(frame) });
+        finish();
+      }
+    };
+
+    ws.addEventListener("open", () => {
+      if (closed)
+        return;
+      opened = true;
+      if (connectTimer !== null) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      send({ type: "auth", token });
+      send({
+        type: "subscribe",
+        scopes: [`jam:${jamId}`],
+        jamOnlyTables: JAM_ONLY_TABLES
+      });
+      startHeartbeat();
+      scheduleAuth(token);
+    });
+    ws.addEventListener("message", (event) => {
+      if (closed)
+        return;
+      handleMessage(decodeMessage(event.data));
+    });
+    ws.addEventListener("close", (event) => {
+      if (closed)
+        return;
+      cleanup();
+      const code = Number(event?.code ?? 0);
+      const reason = String(event?.reason ?? "");
+      if (settled) {
+        finish({ type: "done" });
+        return;
+      }
+      const authFailure = [4001, 4003, 4401, 4403].includes(code) || /auth|token|unauthor|forbidden/iu.test(reason);
+      this.noteUnavailable();
+      fail(new RealtimeUnavailableError(
+        authFailure ? "Capy 实时连接认证失败" : `Capy 实时连接已关闭（${code}${reason ? `：${reason}` : ""}）`,
+        { code: authFailure ? "realtime_auth_failed" : "realtime_closed" }
+      ));
+    });
+    ws.addEventListener("error", () => {
+      if (closed)
+        return;
+      this.noteUnavailable();
+      fail(new RealtimeUnavailableError("Capy 实时连接失败"));
+    });
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (closed || opened)
+        return;
+      this.noteUnavailable();
+      fail(new RealtimeUnavailableError("连接 Capy 实时通道超时"));
+      closeSocket();
+    }, this.connectTimeoutMs);
+    connectTimer.unref?.();
+    if (signal) {
+      abortListener = () => {
+        if (closed)
+          return;
+        fail(new DOMException("Aborted", "AbortError"));
+        closeSocket();
+      };
+      if (signal.aborted)
+        abortListener();
+      else
+        signal.addEventListener("abort", abortListener, { once: true });
+    }
+    try {
+      for (;; ) {
+        const step = await next();
+        if (step.done)
+          return;
+        yield step.value;
+        if (step.value.type === "done" || step.value.type === "error" || step.value.type === "failed")
+          return;
+      }
+    } finally {
+      if (!closed) {
+        closed = true;
+        cleanup();
+        closeSocket();
+      }
+    }
+  }
+
+  noteUnavailable() {
+    this.unavailableUntil = Date.now() + UNAVAILABLE_BACKOFF_MS;
+  }
+}

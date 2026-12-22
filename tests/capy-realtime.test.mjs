@@ -1,0 +1,147 @@
+// tests/capy-realtime.test.mjs —— 桌面端 realtime WebSocket 协议与回退边界
+//
+// 全部离线：WebSocket 用假实现，不发真实连接。
+
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { RealtimeClient, RealtimeUnavailableError } from "../src/capy/adapters/capy/realtime-client.mjs"
+import { CAPY_APP_ORIGIN, CAPY_REALTIME } from "../src/capy/adapters/capy/endpoints.mjs"
+import { UA } from "../src/capy/adapters/capy/client-version.mjs"
+
+class FakeWebSocket {
+  static instances = []
+  constructor(url, options = {}) {
+    this.url = url
+    this.options = options
+    this.readyState = 0
+    this.listeners = new Map()
+    this.sent = []
+    FakeWebSocket.instances.push(this)
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, [])
+    this.listeners.get(type).push(fn)
+  }
+  emit(type, event = {}) {
+    for (const fn of this.listeners.get(type) ?? []) fn(event)
+  }
+  send(data) {
+    this.sent.push(data)
+  }
+  close(code = 1000, reason = "") {
+    if (this.readyState === 3) return
+    this.readyState = 3
+    this.emit("close", { code, reason })
+  }
+  open() {
+    this.readyState = 1
+    this.emit("open", {})
+  }
+  message(data) {
+    this.emit("message", { data })
+  }
+}
+
+function delta(jamId, value) {
+  return JSON.stringify({ type: "delta", jamId, delta: value })
+}
+
+test("RealtimeClient：连接 realtime、auth + subscribe、text-delta 与 run-end done", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({
+    token: "jwt-token",
+    refreshToken: async () => "jwt-token",
+    jamId: "jam_1",
+  })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  assert.ok(ws)
+  assert.equal(ws.url, CAPY_REALTIME)
+  assert.equal(ws.options.headers.origin, CAPY_APP_ORIGIN)
+  assert.equal(ws.options.headers["user-agent"], UA)
+  ws.open()
+  const frames = ws.sent.map((item) => JSON.parse(item))
+  assert.deepEqual(frames[0], { type: "auth", token: "jwt-token" })
+  assert.deepEqual(frames[1], {
+    type: "subscribe",
+    scopes: ["jam:jam_1"],
+    jamOnlyTables: ["ledger", "machine", "machine_backing", "mobile_session"],
+  })
+  ws.message(JSON.stringify({ type: "subscribed", scopes: ["jam:jam_1"] }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "你" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "好" } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  assert.deepEqual(await first, { value: { type: "delta", text: "你" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "delta", text: "好" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+})
+
+test("RealtimeClient：provider-error 映射为 CapyError，run-end failed 产出 failed", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", {
+    type: "llm-event",
+    event: { type: "provider-error", message: "slow down", code: "rate_limited", status: 429, retryable: true },
+  }))
+  const errorStep = await first
+  assert.equal(errorStep.value.type, "error")
+  assert.equal(errorStep.value.error.kind, "rate_limited")
+  assert.equal(errorStep.value.error.retryable, true)
+  assert.equal((await iterator.next()).done, true)
+
+  FakeWebSocket.instances = []
+  const failed = client.stream({ token: "jwt", jamId: "jam_2" })
+  const failedFirst = failed.next()
+  const ws2 = FakeWebSocket.instances[0]
+  ws2.open()
+  ws2.message(delta("jam_2", { type: "run-end", status: "failed" }))
+  assert.deepEqual(await failedFirst, { value: { type: "failed" }, done: false })
+  assert.equal((await failed.next()).done, true)
+})
+
+test("RealtimeClient：turn-end settled 在 settleMs 后结束；连接提前关闭会退避", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "ok" } }))
+  ws.message(delta("jam_1", { type: "turn-end", outcome: "settled" }))
+  assert.deepEqual(await first, { value: { type: "delta", text: "ok" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+
+  FakeWebSocket.instances = []
+  const closing = client.stream({ token: "jwt", jamId: "jam_3" })
+  const pending = closing.next()
+  const ws2 = FakeWebSocket.instances[0]
+  ws2.open()
+  ws2.close(1006, "")
+  await assert.rejects(() => pending, (error) => error instanceof RealtimeUnavailableError)
+  const count = FakeWebSocket.instances.length
+  await assert.rejects(
+    () => client.stream({ token: "jwt", jamId: "jam_4" }).next(),
+    (error) => error instanceof RealtimeUnavailableError,
+  )
+  assert.equal(FakeWebSocket.instances.length, count)
+})
+
+test("RealtimeClient：abort 信号以 AbortError 结束", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const controller = new AbortController()
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1", signal: controller.signal })
+  const pending = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  controller.abort()
+  await assert.rejects(() => pending, (error) => error instanceof DOMException && error.name === "AbortError")
+})

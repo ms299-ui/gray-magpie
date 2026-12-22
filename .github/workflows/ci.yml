@@ -53,4 +53,4 @@ jobs:
       - uses: ./.github/actions/check
         with:
           target: .
-          template: "true"
+          template: "false"

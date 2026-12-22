@@ -1,602 +1,651 @@
-// magpie 插件完整模板
+// Capy AI provider plugin for magpie
 //
-// 九项全实现，一项不缺。复制后改 PROVIDER / BASE / 各 TODO 即可。
-//
-// ⚠ 这份模板是**一个供应商**的形态。如果同一厂商有国内 / 国际两套云、
-//   而且必须是 magpie 里的两张卡（两组登录态并存），别在这份上打补丁 ——
-//   照 MULTI-PROVIDER.md 的 makePlugin(SITE) 骨架重写，五条铁律照抄。
-//
-// ═══════════════════════════════════════════════════════════════════════
-// 九项清单
-// ═══════════════════════════════════════════════════════════════════════
-//
-//  钩子（magpie 会调）
-//   ① config(cfg)                     声明 provider + 静态模型表
-//   ② auth.methods[].authorize()      登录
-//   ③ auth.refresh(auth, provider)    续期
-//   ④ auth.loader(getAuth, provider)  请求接管
-//   ⑤ auth.usage(getAuth, provider)   额度 → 卡片进度条
-//   ⑥ auth.checkin(getAuth, provider) 签到
-//   ⑦ provider.models(provider,{auth}) 每账号目录
-//   ⑧ "chat.headers"(input, output)   每请求加头
-//
-//  数据字段（不是钩子但决定 UI）
-//   ⑨ accountId / uid                 卡片显示名 + 同名区分
-//      auth.icon / magpie.icon         卡片图标
-//      auth.maxConcurrency             并发数
-//      auth.options                    卡片上的插件选项栏 —— ⚠ 模板默认一条，placement: "top"（置顶）
-//
-// ═══════════════════════════════════════════════════════════════════════
-// 三条铁律
-// ═══════════════════════════════════════════════════════════════════════
-//
-// 1. config.models 必须有内容 —— 未登录也要有，否则显示 "0 models"
-// 2. authorize() 立刻返回 —— 真正等登录的是 callback()，否则和 magpie 死锁
-// 3. refresh 返回的是合并 —— client.auth.set 是整体替换，两者不同
-//
-// ═══════════════════════════════════════════════════════════════════════
+// 反代 Capy AI 客户端：对齐 Capy 桌面端 0.13.1 的请求头与 createJam 载荷，
+// 通过无头设备隧道把 magpie 的 OpenAI 兼容请求转成 Capy 原生线程与 SSE。
+// 协议实现参考 baiz329/magpie-capy-server（MIT），详见 NOTICE.md 与 docs/internals.md。
 
-// ═══════════════════════════════════════════════════════════════════════
-// ⚠ 这是一个模板 —— 改完下面三行才有意义
-// ═══════════════════════════════════════════════════════════════════════
-//
-//   PROVIDER        改成厂商自己的 id（agent 用 <id>/<model> 命名）
-//   PROVIDER_NAME   供应商名 —— 必须 <中文> <English>，英文照抄厂商官方品牌写法
-//                   （插件卡片标题是 package.json 的 name，同一套约定）
-//   BASE            上游 API 基址
-//
-// 然后实现 index.mjs 底部的五个 TODO 函数。
-//
-// ═══════════════════════════════════════════════════════════════════════
-
-// ── 额度窗口的构造器 ─────────────────────────────────────────────────
-// 见 src/quota.mjs：它把「写错不报错、但 GUI 和智能路由会坏」的五类写法变成运行时错误。
-// 派生仓库把 src/ 一起带走即可（GUIDE 第 1 步已写明）。
-import { usage as buildUsage, usageWindow } from "./src/quota.mjs"
 import { createRefreshLock } from "./src/refresh-lock.mjs"
 import { createUsageCache } from "./src/usage-cache.mjs"
-import { rewriteRefusal } from "./src/status.mjs"
 import { uidOf } from "./src/credential.mjs"
+import { STATIC_CATALOG } from "./src/capy/adapters/capy/static-catalog.mjs"
+import { CapyAppClient } from "./src/capy/adapters/capy/app-client.mjs"
+import { createDesktopVersionProbe, FALLBACK_DESKTOP_VERSION, UA } from "./src/capy/adapters/capy/client-version.mjs"
+import { CapyLoginSources } from "./src/capy/adapters/capy/browser-login.mjs"
+import { combineCookieInputs, resolveCookieCredential } from "./src/capy/adapters/capy/cookie-login.mjs"
+import { HeadlessDeviceRuntime, FileSecretStore } from "./src/capy/adapters/capy/device-tunnel.mjs"
+import {
+  CAPY_ORIGIN,
+  CAPY_PUBLIC,
+  CAPY_SIGN_IN_URL,
+  clientFeatures,
+  clientHeaders,
+  deriveClientId,
+  newClientId,
+  normalizeClientId,
+} from "./src/capy/adapters/capy/endpoints.mjs"
+import { CapyPublicClient } from "./src/capy/adapters/capy/public-client.mjs"
+import { RealtimeClient } from "./src/capy/adapters/capy/realtime-client.mjs"
+import { ConsoleLogger } from "./src/capy/adapters/platform/console-logger.mjs"
+import { createGuardedFetch } from "./src/capy/adapters/platform/guarded-fetch.mjs"
+import { MemoryCache } from "./src/capy/adapters/platform/memory-cache.mjs"
+import { createProxyFetch, describeProxy, resolveProxyUrl } from "./src/capy/adapters/platform/proxy-fetch.mjs"
+import { SystemClock } from "./src/capy/adapters/platform/system-clock.mjs"
+import { estimateTokens, estimateTokensOfMessages } from "./src/capy/adapters/platform/token-estimate.mjs"
+import { SystemIds } from "./src/capy/adapters/platform/ulid.mjs"
+import { authRecordOf, sessionOfAuth } from "./src/capy/adapters/host/magpie-auth.mjs"
+import { redact } from "./src/capy/observability/redact.mjs"
+import { collectAttachments } from "./src/capy/application/attachments.mjs"
+import { DeviceUseCase } from "./src/capy/application/device.mjs"
+import { CatalogUseCase } from "./src/capy/application/catalog.mjs"
+import { ChatUseCase } from "./src/capy/application/chat.mjs"
+import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
+import { LoginUseCase } from "./src/capy/application/login.mjs"
+import { sniffToolPrefix } from "./src/capy/application/tool-sniff.mjs"
+import { PromptToolBridge } from "./src/capy/application/tools.mjs"
+import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
+import { accountKey } from "./src/capy/domain/account.mjs"
+import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
+import {
+  describeModel,
+  EXTRA_FREE_MODELS,
+  freeFirst,
+  mergeCatalog,
+  reasoningModeOf,
+  resolveModelId,
+} from "./src/capy/domain/model.mjs"
+import {
+  encodeChatStream,
+  encodeCompletion,
+  encodeErrorResponse,
+  encodeModelList,
+  encodeToolCallCompletion,
+  encodeToolCallStream,
+  parseChatRequest,
+} from "./src/capy/protocol/openai.mjs"
 
-// ── 配置 ──────────────────────────────────────────────────────────────
-
-const PROVIDER = "xxx" // ⚠ 改成厂商 id，如 "huawei"
-const PROVIDER_NAME = "⚠ 未命名供应商 Unnamed Provider" // ⚠ 改成 <中文> <English>，英文照抄厂商官方写法
-const BASE = "https://api.xxx.example/v1"
-const SDK = "@ai-sdk/openai-compatible" // 决定 API 形状，见下表
-const REFRESH_LEAD_MS = 5 * 60_000
-
-// npm 包 → API 形状
-//   @ai-sdk/anthropic        → Anthropic Messages  /messages
-//   @ai-sdk/openai           → OpenAI Responses    /responses
-//   @ai-sdk/google           → Gemini              /models/<id>:streamGenerateContent
-//   @ai-sdk/openai-compatible → Chat completions   /chat/completions
-
-// ── 模型表 ────────────────────────────────────────────────────────────
-
-/** [id, 显示名, 上下文窗口, reasoning efforts] */
-// ══════════════════════════════════════════════════════════════════════
-// ⚠ context 必须实测，不要凭印象填
-// ══════════════════════════════════════════════════════════════════════
-//
-// 这个数字会被 magpie 转给 agent（DSH 等），决定它什么时候压缩对话。
-// 填小了：模型明明能收 100 万，agent 在 12.8 万就开始压缩，浪费容量；
-//         更要紧的是路由组按「组内最大」算窗口，一个填小的成员会把整组拉低。
-// 填大了：agent 以为还有余量，请求超了上游才报错，用户看到的是
-//         「内容太长了」这种莫名其妙的错误。
-//
-// 实测办法：造一份约 N token 的文本发过去，看 usage.prompt_tokens 和是否 200。
-//   别把「最大输出」当成「上下文」—— DeepSeek 系常见 128K 输出 / 1M 上下文，
-//   两个数字长得很像，填反了差 8 倍。
-//
-// 下面是占位值，换成你实测的数字。
-const MODELS = [
-  ["model-a", "Model A", 200_000, ["low", "high"]],
-  ["model-b", "Model B", 1_000_000],
+const PROVIDER = "capy"
+const PROVIDER_NAME = "Capy Desktop 助手"
+const BASE = "https://api.capy.ai/api/v1"
+const SDK = "@ai-sdk/openai-compatible"
+const REFRESH_LEAD_MS = 24 * 3600_000
+const MAX_CONCURRENCY = 2
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+const SESSION_HEADER = "x-capy-session"
+const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
+const MODELS = STATIC_CATALOG
+const UNSUPPORTED_PARAMS = [
+  "temperature", "top_p", "max_tokens", "max_completion_tokens",
+  "presence_penalty", "frequency_penalty", "logit_bias", "stop",
+  "n", "seed", "response_format", "logprobs", "user",
 ]
 
-/** 静态模型表（未登录 / 拉取失败时兜底） */
-function staticModels() {
-  const out = {}
-  for (const [id, name, context, efforts] of MODELS) {
-    out[id] = {
-      id,
-      name,
-      api: { id, url: BASE, npm: SDK },
-      status: "active",
-      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-      limit: { context, output: 64_000 },
-      // config 钩子的静态模型走 modalities；capabilities.input 是 provider.models 路径的字段。
-      // 两个都写，避免「只写 capabilities 而 config 路径读不到模态」。
-      modalities: { input: ["text"], output: ["text"] },
-      capabilities: {
-        temperature: true,
-        reasoning: Array.isArray(efforts) && efforts.length > 0,
-        toolcall: true,
-        attachment: false,
-        // HOOKS 十一之三：五个模态键必须显式写布尔（省略 image ≠ text）
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true },
-      },
-      ...(efforts?.length ? { variants: Object.fromEntries(efforts.map((e) => [e, {}])) } : {}),
-    }
+function toMagpieModel(model, providerId, toolsEnabled) {
+  const variants = model.reasoningModes.length > 0
+    ? Object.fromEntries(model.reasoningModes.map((mode) => [mode, {}]))
+    : undefined
+  return {
+    id: model.id,
+    providerID: providerId,
+    name: model.name,
+    ...(model.free ? { free: true } : {}),
+    tool_call: toolsEnabled,
+    attachment: true,
+    api: { id: model.id, url: BASE, npm: SDK },
+    status: "active",
+    headers: {},
+    options: {},
+    limit: {},
+    modalities: { input: ["text", "image"], output: ["text"] },
+    capabilities: {
+      temperature: false,
+      reasoning: model.reasoningModes.length > 0,
+      attachment: true,
+      toolcall: toolsEnabled,
+      input: { text: true, image: true, audio: false, video: false, pdf: true },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      interleaved: false,
+    },
+    ...(variants ? { variants } : {}),
   }
-  return out
 }
 
-// ── 插件入口 ──────────────────────────────────────────────────────────
+function modelMap(models, providerId, toolsEnabled) {
+  return Object.fromEntries(
+    freeFirst(models).map((model) => [model.id, toMagpieModel(model, providerId, toolsEnabled)]),
+  )
+}
 
-export const XxxAuthPlugin = async (_ctx, _options) => {
-  // 同一 refresh_token 的并发续期合并成一次，成功后 60 秒内回放结果。
-  // 键必须是凭据身份（refresh_token），不能用 provider id —— 同渠道多账号会串结果。
-  const refreshLock = createRefreshLock({ replayMs: 60_000 })
-  // 登录补任务与每日签到可能同时触发；同账号共享同一 Promise，不回放成功结果。
+function staticModels(providerId = PROVIDER, toolsEnabled = true) {
+  const models = freeFirst(mergeCatalog(STATIC_CATALOG, EXTRA_FREE_MODELS))
+    .map((raw) => describeModel(raw, { toolsEnabled }))
+  return modelMap(models, providerId, toolsEnabled)
+}
+
+function assertBodySize(bytes) {
+  if (bytes > MAX_REQUEST_BODY_BYTES) {
+    throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+  }
+}
+
+async function readBodyText(input, init) {
+  if (typeof init.body === "string") {
+    assertBodySize(Buffer.byteLength(init.body))
+    return init.body
+  }
+  if (init.body instanceof Uint8Array) {
+    assertBodySize(init.body.byteLength)
+    return new TextDecoder().decode(init.body)
+  }
+  const stream = init.body
+    ? new Response(init.body).body
+    : input instanceof Request
+      ? input.body
+      : null
+  if (!stream) return ""
+  const reader = stream.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength
+    if (total > MAX_REQUEST_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined)
+      throw new CapyError("invalid_request", "请求体超过 2MB 上限", { status: 413 })
+    }
+    chunks.push(value)
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(merged)
+}
+
+async function readJsonBody(input, init) {
+  const text = await readBodyText(input, init)
+  if (!text.trim()) return {}
+  return JSON.parse(text)
+}
+
+function loginErrorText(error) {
+  if (error instanceof CapyError) return error.message
+  return error instanceof Error ? error.message : String(error)
+}
+
+async function textOf(events) {
+  let text = ""
+  for await (const event of events) {
+    if (event.type === "delta") text += event.text
+    else if (event.type === "final" && !text) text = event.text
+    else if (event.type === "error") throw event.error
+  }
+  return text
+}
+
+export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
+  const providerId = String(_options?.providerId || process.env.MAGPIE_CAPY_PROVIDER_ID || PROVIDER).trim()
+  const toolsEnabled = _options?.toolsEnabled !== false
+  const configuredVariant = String(
+    _options?.promptVariant ?? process.env.MAGPIE_CAPY_PROMPT_VARIANT ?? "auto",
+  ).trim().toLowerCase()
+  const minimalGate = new MinimalVariantGate(configuredVariant !== "minimal")
+
+  const refreshLock = createRefreshLock({ replayMs: 0 })
   const checkinLock = createRefreshLock({ replayMs: 0 })
-
-  // 额度卡片会被频繁刷新：成功 60 秒、失败 5 秒，同 key 并发合并。
-  // key 用凭据身份，不能用 provider id —— 同渠道多账号会串额度。
   const usageCache = createUsageCache({ ttlMs: 60_000, failTtlMs: 5_000 })
 
-  // _ctx 是宿主给的上下文：{ client, directory, … }。
-  // 打日志用 _ctx?.client?.app?.log?.({ service, level, message })。
-  //
-  // ⚠ 不要往 magpie 的目录里写任何东西（包括它自己的 ~/.cache/magpie/*.json）：
-  //   那份文件属于 magpie。插件只读，不写。
-  //   卡片标题、「源码」按钮、市场文案的载体是 registry 条目，见 registry-entry.json。
+  const clock = new SystemClock()
+  const ids = new SystemIds()
+  const logger = new ConsoleLogger("capy")
+
+  const proxyUrl = resolveProxyUrl({
+    ...(_options?.proxy === undefined ? {} : { proxy: _options.proxy }),
+  })
+  const fetchImpl = createProxyFetch(fetch, proxyUrl, {
+    onWarn: (message) => logger.warn(message),
+  })
+  if (proxyUrl) logger.event("proxy_enabled", { proxy: describeProxy(proxyUrl) })
+
+  const attachmentFetch = createGuardedFetch(fetch, {
+    maxRedirects: 3,
+    timeoutMs: 15_000,
+    allowPorts: [80, 443],
+    onBlock: (reason) => logger.warn("attachment fetch blocked", { reason }),
+  })
+
+  const cache = new MemoryCache(() => clock.now())
+  const app = new CapyAppClient(fetchImpl, undefined, createDesktopVersionProbe({
+    fetchImpl,
+    onWarn: (message) => logger.warn(message),
+  }))
+  const publicApi = new CapyPublicClient(fetchImpl)
+  const realtimeEnabled = _options?.realtime !== false && String(process.env.MAGPIE_CAPY_REALTIME ?? "1").trim().toLowerCase() !== "0"
+  const realtime = realtimeEnabled ? new RealtimeClient() : undefined
+  const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
+  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger })
+  const device = new DeviceUseCase(runtime)
+  const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
+  const catalog = new CatalogUseCase({
+    publicPort: publicApi,
+    fallback: STATIC_CATALOG,
+    toolsEnabled,
+    cache,
+  })
+  const usage = new UsageUseCase({ publicApi, cache })
+  const tools = new PromptToolBridge()
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools, toolsEnabled, realtime })
+  const initialModels = staticModels(providerId, toolsEnabled)
+
+  async function modelsFor(session) {
+    try {
+      const snapshot = await catalog.load(session.accessToken)
+      return modelMap(snapshot.models, providerId, toolsEnabled)
+    } catch (error) {
+      if (isAuthError(error)) throw error
+      return initialModels
+    }
+  }
+
+  async function complete(credential) {
+    return authRecordOf(await login.complete(credential))
+  }
+
+  async function fetchUsage(auth) {
+    const session = sessionOfAuth(auth)
+    const snapshot = await usage.load(session.accessToken)
+    if (snapshot.error) return { error: snapshot.error, windows: [] }
+    const info = device.peek(session)
+    return withDeviceWindow(snapshot, {
+      connected: info.connected,
+      name: info.connected ? info.name : "",
+    })
+  }
 
   return {
-
-  // ═══ ① 声明 provider ══════════════════════════════════════════════
-  config: async (cfg) => {
-    cfg.provider ??= {}
-    // ⚠ 用 ??= ，不要覆盖用户在 plugins.json 里配的
-    cfg.provider[PROVIDER] ??= {
-      name: PROVIDER_NAME,
-      npm: SDK,
-      api: BASE,
-      models: staticModels(), // ⚠ 未登录时也必须有内容
-    }
-  },
-
-  auth: {
-    provider: PROVIDER,
-
-    // ── 数据字段（不是钩子）────────────────────────────────────────
-    // ⚠ 图标要写两份，缺一份就有地方显示灰方块：
-    //   这里 auth.icon        → 供应商列表那一行、用量概览的卡
-    //   package.json 的
-    //     magpie.icon        → 插件列表那一行、插件详情页左上角
-    //   两处内容一样，直接抄同一份 data URI。见 HOOKS.md「插件自己的图标」。
-    icon: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMWYyOTM3Ii8+PHRleHQgeD0iNjQiIHk9Ijg0IiBmb250LXNpemU9IjYwIiBmb250LWZhbWlseT0ic3lzdGVtLXVpLHNhbnMtc2VyaWYiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiM2MGE1ZmEiIHRleHQtYW5jaG9yPSJtaWRkbGUiPkE8L3RleHQ+PC9zdmc+",
-    maxConcurrency: 4, // 1-1000
-    refreshLead: REFRESH_LEAD_MS,
-
-    // ── provider 级开关：auth.options（模板默认启用一条，并置顶）────────────
-    //
-    // 这一栏画在供应商卡片的编辑器里。`placement: "top"` = **账号下面、路由上面**；
-    // 不写就落到模型列表下面 —— 卡片一长，用户滚不到。所以模板默认置顶。
-    //
-    // magpie ≥ 0.1.2985 才认这个字段：旧版**忽略**它（开关不显示，按 `default` 走）。
-    // 所以开关只能用来切换「可选行为」，不能拿它当唯一入口 —— 默认值必须是能用的。
-    // 这条 `session-header` 接在下面 `chat.headers` 上；换成你自己的开关时，两处一起改。
-    //
-    // ⚠ 切换开关**不会重跑插件工厂** —— 工厂只在插件加载时执行一次。
-    //   把选项值在工厂里读成 `const on = …` 会永远停在旧值；必须在使用点实时读：
-    //
-    //     const on = _ctx?.magpie?.option?.(PROVIDER, "<开关名>") === true
-    //
-    //   `_ctx` 就是**插件工厂的第一个参数**（`export async function XxxAuthPlugin(_ctx = {}, _options = {})`），
-    //   契约里写作 `input.magpie.option(provider, key)` —— 是同一个东西，**不是**某个钩子收到的入参。
-    //   宿主在插件函数里能拿到 `_ctx.magpie`；测试里 `_ctx` 可能是 `{}`，必须可选链兜底。
-    options: [
-      {
-        key: "session-header", // ⚠ 稳定键名，别跟着文案改
-        label: "附带会话头",
-        description: "打开后每个请求带 x-xxx-session；关掉便于对比上游的缓存命中。",
-        default: true,
-        placement: "top", // ⚠ 默认置顶 —— 派生时别删这一行
-      },
-    ],
-    // 需要「最新 / 指定账号 / 手动码」邀请来源下拉时，用 src/invite-policy.mjs；
-    // 没有邀请机制的厂商不要盲目添加 invite_preferred 开关。
-
-    // ═══ ② 登录 ═══════════════════════════════════════════════════
-    methods: [
-      {
-        type: "oauth",
-        label: `Sign in with ${PROVIDER_NAME}`,
-
-        // 可选：登录前的问题
-        prompts: [
-          // {
-          //   type: "select",
-          //   key: "region",
-          //   message: "Region",
-          //   options: [
-          //     { label: "Global", value: "global" },
-          //     { label: "China", value: "cn", hint: "xxx.cn" },
-          //   ],
-          // },
-          // {
-          //   type: "text",            // 或 "password"（不显示输入）
-          //   key: "team",
-          //   message: "Team id",
-          //   placeholder: "t-...",
-          //   when: { key: "region", op: "eq", value: "global" },
-          //   validate: (v) => (/^t-/.test(v) ? undefined : "Starts with t-"),
-          // },
-        ],
-
-        /**
-         * ⚠ 必须立刻返回，不能在这里 await 用户完成登录。
-         *   否则和 magpie 双向死锁。真正等登录的是 callback()。
-         *
-         * inputs 只在有 prompts 时传入，否则是 undefined。
-         */
-        async authorize(inputs) {
-          const flow = await startLoginFlow(inputs) // TODO: 启动登录流程
-          return {
-            url: flow.url, // magpie 打开这个地址
-            instructions: "在打开的页面里完成登录，本窗口会自动继续。",
-            method: "auto", // "auto" | "code"（code = 用户要粘贴授权码）
-            opened: false, // true = 插件自己已经开了页面，magpie 别再开
-
-            async callback(code) {
-              // TODO: 等登录完成 / 用 code 换 token
-              const t = await flow.result
-              if (!t) return { type: "failed", error: "登录超时" }
-
-              return {
-                type: "success",
-                refresh: t.refresh_token,
-                access: t.access_token,
-                expires: Date.now() + t.expires_in * 1000,
-
-                // ⚠ 决定卡片显示什么（三级回退：accountId → metadata.email → email）
-                accountId: t.email || t.nickname || "",
-
-                // ⚠ 区分同名账号（issue #413）
-                uid: t.uid || "",
-              }
-            },
-          }
-        },
-      },
-
-      // API key 方式（可选）
-      // {
-      //   type: "api",
-      //   label: `${PROVIDER_NAME} API key`,
-      //   placeholder: "xxx-...",
-      //   // 没有 authorize → 原样保存 { type: "api", key }
-      //   // 有 authorize(inputs) → 返回 { type: "success", key }
-      // },
-    ],
-
-    // ═══ ③ 续期 ═══════════════════════════════════════════════════
-    /**
-     * 返回值 **合并** 到旧账号上（与 client.auth.set 的整体替换不同）。
-     *
-     * 运行时机：OAuth 账号的 expires 距现在 < refreshLead 时，
-     * 在 loader / models / usage / 请求之前。
-     *
-     * 串行化：同一 refresh_token 的并发续期会合并成一次（`src/refresh-lock.mjs`），
-     * 成功后 60 秒内回放结果 —— 一次性 refresh_token 不会被用两次，
-     * 宿主 `auth.refresh` 与请求链路同时触发也不会各花一次旧 token。
-     *
-     * expires 为 0 或不存在的账号永不续期。
-     */
-    async refresh(auth, provider) {
-      if (!auth?.refresh) return undefined // 没有 refresh_token，不续期
-
-      try {
-        // 键 = 凭据身份；同 key 的并发调用共享同一个 in-flight promise
-        const t = await refreshLock.run(`${PROVIDER}\n${auth.refresh}`, () => exchangeRefresh(auth.refresh)) // TODO: exchangeRefresh 按厂商实现
-        if (!t) return undefined
-        return {
-          access: t.access_token,
-          // 服务端可能轮换 refresh_token，没给就沿用旧的
-          refresh: t.refresh_token ?? auth.refresh,
-          expires: Date.now() + t.expires_in * 1000,
-        }
-      } catch (e) {
-        // refresh_token 被拒 → 标记账号，不再重试直到重新登录
-        if (/invalid_grant|expired|invalid/i.test(String(e?.message))) {
-          throw Object.assign(new Error("登录已失效，请重新登录"), { signIn: "expired" })
-        }
-        // 其它错误 → 30 秒后重试
-        throw e
+    config: (cfg) => {
+      const providers = (cfg.provider ??= {})
+      providers[providerId] ??= {
+        name: PROVIDER_NAME,
+        npm: SDK,
+        api: BASE,
+        models: initialModels,
+        searches: false,
       }
     },
 
-    // ═══ ④ 请求接管 ═══════════════════════════════════════════════
-    /**
-     * 每个账号跑一次（登录态变化后会重跑）。
-     *
-     * 返回的字段：
-     *   baseURL  请求去哪（优先于模型的 api 和 provider 的 api）
-     *   apiKey   按 npm 包自动加头：
-     *              @ai-sdk/anthropic → x-api-key
-     *              @ai-sdk/google    → x-goog-api-key
-     *              其它              → Authorization: Bearer
-     *   headers  每个请求都加
-     *   fetch    真正的请求函数
-     *
-     * 请求头的设置顺序（后者覆盖前者）：
-     *   sdkHeaders(apiKey) → loader.headers → gateway 的 → chat.headers 的
-     */
-    async loader(getAuth, provider) {
-      const auth = await getAuth()
-      if (!auth || auth.type !== "oauth") return {}
-
-      return {
-        baseURL: BASE,
-        apiKey: auth.access, // 或空字符串，自己在 fetch 里加头
-        headers: {
-          "user-agent": "XxxClient/1.0.0", // ⚠ 很多厂商硬校验这个
+    auth: {
+      provider: providerId,
+      icon: ICON,
+      maxConcurrency: MAX_CONCURRENCY,
+      refreshLead: REFRESH_LEAD_MS,
+      options: [
+        {
+          key: "session-header",
+          label: "附带会话头",
+          description: "打开后每个请求带 x-capy-session；关掉便于对比上游的缓存命中。",
+          default: true,
+          placement: "top",
         },
-
-        async fetch(input, init) {
-          // ⚠ 每次重新读 auth —— 可能已被 refresh 更新
-          const fresh = await getAuth()
-          if (!fresh) throw new Error(`${PROVIDER_NAME} 未登录`)
-
-          const req = input instanceof Request ? input : null
-          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : req?.url ?? ""
-
-          // 合并请求头：先取进来的，再被我们的覆盖
-          const incoming = new Headers(init?.headers ?? req?.headers ?? {})
-          const headers = {
-            authorization: `Bearer ${fresh.access}`,
-            "content-type": "application/json",
-          }
-          for (const [k, v] of incoming) {
-            const lower = k.toLowerCase()
-            // 这几个必须由我们决定
-            if (["authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "user-agent"].includes(lower)) continue
-            headers[k] = v
-          }
-
-          let body = init?.body
-          if (body === undefined && req) body = await req.text()
-
-          // TODO: 按需改写 body（比如加 stream_options）
-
-          const res = await fetch(url, {
-            method: init?.method ?? "POST",
-            headers,
-            body,
-            signal: init?.signal ?? req?.signal ?? AbortSignal.timeout(300_000),
-          })
-
-          // 模型不存在 → 返回 404，magpie 只搁置这个模型
-          // if (res.status === 404) { ... }
-
-          // 登录被拒 → 401 或响应头 X-Magpie-Sign-In: expired
-          // 这个 401 是别的事 → X-Magpie-Sign-In: kept
-          // 已续期 → X-Magpie-Sign-In: renewed
-
-          // 只分类 400/422 的明确余额/渠道/模型/限流错误；SSE 与其它响应原样返回。
-          return rewriteRefusal(res)
-        },
-      }
-    },
-
-    // ═══ ⑤ 额度 ═══════════════════════════════════════════════════
-    /**
-     * 决定卡片上的进度条。
-     *
-     * windows[].name     → 进度条上方的标签
-     * windows[].used     → 已用百分比（0-100，超额 >100）
-     * windows[].display  → 数字显示，如 "2,131.63 / 3,400 积分"
-     * windows[].amount   → 已用
-     * windows[].limit    → 总量
-     * windows[].unit     → 单位
-     * windows[].resetsAt → 重置时间
-     * windows[].aside    → true 表示用光不停账号（附加额度）
-     *
-     * 只给 used 不给 display/amount/limit → 只有光秃秃的进度条。
-     */
-    async usage(getAuth, provider) {
-      const auth = await getAuth()
-      if (!auth) return { error: "未登录", windows: [] }
-
-      // 只缓存有凭据身份的账号；匿名调用本来就不会打到上游。
-      const usageKey = uidOf(auth)
-      if (!usageKey) return { error: "未登录", windows: [] }
-
-      let u
-      try {
-        u = await usageCache.readSWR(String(usageKey), () => fetchUsage(auth), { timeoutMs: 10_000 }) // TODO
-      } catch (e) {
-        // 上游失败 → 让卡片显示原因。抛出去 magpie 只会记成「读取失败」，用户看不到原因。
-        return { error: String(e?.message ?? e), windows: [] }
-      }
-
-      // ⚠ 下面的窗口由 src/quota.mjs 的构造器生成 —— 它在**写法错**时直接抛 QuotaShapeError：
-      //   写错的窗口不会让插件崩，只会让 GUI 显示「剩余额度未知」、让这个号在智能路由里
-      //   被当成不存在，而日志里什么都没有。把这几类错变成运行时错误，是这个构造器唯一的用途。
-      return buildUsage({
-        plan: u.plan,       // 卡片上的 "Free plan" 标签
-        user: u.user,       // 厂商那边这个账号的名字
-        until: u.until,     // 套餐到期
-        renew: "auto",      // "auto" | "off"
-        balance: u.balance, // "$12.40"
-
-        windows: [
-          // ① 占比型：used 必填，漏了按 0% = 满额算，空号反而排到路由队首
-          usageWindow({
-            name: "5 小时",
-            used: u.percentUsed,  // 0-100，超额可 >100
-            resetsAt: u.resetsAt, // ISO / 秒 / 毫秒都行，构造器统一转 ISO
-            span: 18000,          // 窗口长度（秒）
-          }),
-
-          // ② 数量型（有上限）：amount / limit 必须成对，limit > 0
-          // usageWindow({ name: "积分", used: 37, amount: 370, limit: 1000, unit: "积分", resetsAt: u.resetsAt }),
-
-          // ③ 钱包型（只有余额、没有上限）：给 balance，**不要**给 used
-          // usageWindow({ name: "积分", balance: 6291, unit: "积分" }),
-
-          // ④ 附加额度（用光也不停账号）：aside: true，**不要**给 amount/limit
-          // usageWindow({ name: "赠送", used: 0, aside: true, display: "5,500" }),
-
-          // ⑤ 号被蹬空：给 used: 100，别「什么都不画」—— 不画 = 没有参与路由的窗口 = 它继续排前面
-          // usageWindow({ name: "积分", used: 100, display: "已耗尽" }),
-        ],
-
-        // 可选：还能用几次重置
-        // resets: { count: 2, fiveHour: 1, weekly: 1 },
-
-        // 可选：这次读取对登录态意味着什么
-        // signIn: "expired" | "kept" | "renewed",
-      })
-    },
-
-    // ═══ ⑥ 签到 ═══════════════════════════════════════════════════
-    /**
-     * 调用规则（magpie 契约原文）：
-     *   - 按 **北京时间**，每账号每天一次
-     *   - 当天失败后还会再调
-     *   - 抛异常 = 失败
-     *   - 在账号的 scope 里，它刷新的 token 会存到该账号
-     *
-     * outcome 六种：
-     *   "claimed"     刚签到成功
-     *   "done"        今天已经签过了
-     *   "ineligible"  这个账号不能参加
-     *   "inactive"    没有签到活动
-     *   "captcha"     厂商要验证码 —— 让用户去官方 App 手动签，永不解
-     *   "failed"      失败
-     */
-    async checkin(getAuth, provider) {
-      const auth = await getAuth()
-      if (!auth) return { outcome: "failed", message: "未登录" }
-
-      const account = uidOf(auth)
-      if (!account) return { outcome: "failed", message: "未登录" }
-      const key = `${provider?.id || PROVIDER}\n${account}`
-      return checkinLock.run(key, async () => {
-        try {
-          const r = await doCheckin(auth) // TODO
-
-          // 厂商没有签到功能
-          if (!r.supported) {
-            return { outcome: "inactive", message: `${PROVIDER_NAME} 无每日签到` }
-          }
-
-          // 今天已经签过
-          if (r.alreadyToday) {
-            return { outcome: "done", message: "今天已签到", streak: r.streakDays }
-          }
-
-          // 厂商要验证码 —— 永远不要去解
-          if (r.needsCaptcha) {
+      ],
+      methods: [
+        {
+          type: "oauth",
+          label: "从本机 Capy 客户端导入（只登录，不需要运行桌面端）",
+          async authorize() {
+            const probe = login.login("local").then((session) => authRecordOf(session))
+            probe.catch(() => {})
             return {
-              outcome: "captcha",
-              message: "厂商要求验证码，请到官方 App 里手动签到",
+              url: CAPY_ORIGIN,
+              opened: true,
+              method: "auto",
+              instructions: "正在读取本机 Capy 登录态（只读登录凭据，不需要启动 Capy 桌面端）…",
+              async callback() {
+                try {
+                  return await probe
+                } catch (error) {
+                  return { type: "failed", error: redact(loginErrorText(error)) }
+                }
+              },
             }
-          }
+          },
+        },
+        {
+          type: "oauth",
+          label: "浏览器登录（Google / GitHub / Passkey / 邮箱）",
+          async authorize() {
+            const controller = new AbortController()
+            const probe = login.login("browser", controller.signal).then((session) => authRecordOf(session))
+            probe.catch(() => {})
+            return {
+              url: CAPY_SIGN_IN_URL,
+              opened: true,
+              method: "auto",
+              instructions:
+                "已打开 Capy 官方登录页。用 Google、GitHub、Passkey 或邮箱登录；"
+                + "登录成功后会自动读取登录态，不需要复制任何东西。",
+              close: () => controller.abort(),
+              async callback(_value, callbackOptions = {}) {
+                const onAbort = () => controller.abort()
+                callbackOptions.signal?.addEventListener("abort", onAbort, { once: true })
+                try {
+                  return await probe
+                } catch (error) {
+                  return { type: "failed", error: redact(loginErrorText(error)) }
+                } finally {
+                  callbackOptions.signal?.removeEventListener("abort", onAbort)
+                  controller.abort()
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "粘贴 Cookie 登录（无头 / 服务器适用）",
+          prompts: [
+            {
+              type: "text",
+              key: "clerkCookie",
+              message: "粘贴 clerk 请求的完整 Cookie 请求头（从 Network（网络）→ clerk.capy.ai 请求 → Request Headers（请求标头）复制，必须包含 __client）",
+            },
+            {
+              type: "text",
+              key: "sessionCookie",
+              message: "粘贴 __session 的值（从 Application（应用）→ Cookies（Cookie）→ https://capy.ai → __session 复制完整值；若没有 __session，可粘贴 __session_VSH_xxx 的值，或直接填 Clerk session id）",
+            },
+          ],
+          async authorize(inputs = {}) {
+            const probe = (async () => {
+              const combined = combineCookieInputs(
+                typeof inputs.clerkCookie === "string" ? inputs.clerkCookie : "",
+                typeof inputs.sessionCookie === "string" ? inputs.sessionCookie : "",
+              )
+              const credential = await resolveCookieCredential(combined, { clerk: app.clerk })
+              return authRecordOf(await login.complete(credential))
+            })()
+            probe.catch(() => {})
+            return {
+              url: "",
+              method: "auto",
+              instructions: "正在用两段 Cookie 登录…",
+              async callback() {
+                try {
+                  return await probe
+                } catch (error) {
+                  return { type: "failed", error: redact(loginErrorText(error)) }
+                }
+              },
+            }
+          },
+        },
+      ],
 
-          // 刚签到成功
-          return {
-            outcome: "claimed",
-            credit: r.credit,
-            streak: r.streakDays,
-            message: r.message,
-          }
+      async refresh(auth) {
+        if (!auth?.refresh) return undefined
+        let session
+        try {
+          session = sessionOfAuth(auth)
+        } catch {
+          throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
+        }
+        try {
+          return await refreshLock.run(`${PROVIDER}\n${auth.refresh}`, async () => {
+            let clerkValid = true
+            try {
+              await app.sessionJwt(session.clerk)
+            } catch (error) {
+              if (isAuthError(error)) clerkValid = false
+              else return undefined
+            }
+            if (clerkValid) {
+              try {
+                await publicApi.listModels(session.accessToken)
+                return authRecordOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
+              } catch (error) {
+                if (!isAuthError(error)) return undefined
+              }
+            }
+            try {
+              return await complete({
+                clientJwt: session.clerk.clientJwt,
+                sessionId: session.clerk.sessionId,
+                userId: session.uid,
+                orgId: session.orgId,
+                clientId: session.clientId,
+                source: "refresh",
+              })
+            } catch {
+              throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
+            }
+          })
+        } catch (error) {
+          if (error?.signIn === "expired") throw error
+          throw error
+        }
+      },
+
+      async loader(getAuth) {
+        const auth = await getAuth()
+        if (!auth || auth.type !== "oauth") return {}
+        return {
+          baseURL: BASE,
+          apiKey: auth.access,
+          headers: { "user-agent": UA },
+          async fetch(input, init = {}) {
+            const fresh = await getAuth()
+            let session
+            try {
+              session = sessionOfAuth(fresh)
+            } catch (error) {
+              return encodeErrorResponse(error)
+            }
+            const key = accountKey(session)
+            const request = input instanceof Request ? input : null
+            const url = typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : request?.url ?? ""
+            const method = String(init.method ?? request?.method ?? "GET").toUpperCase()
+            const route = url.split("?")[0] ?? ""
+            const signal = init.signal ?? request?.signal ?? undefined
+
+            try {
+              if (method === "GET" && /\/models$/u.test(route)) {
+                const models = await modelsFor(session)
+                return encodeModelList(
+                  Object.values(models).map((model) => ({ id: model.id, name: model.name })),
+                  providerId,
+                )
+              }
+              if (!/\/chat\/completions$/u.test(route)) {
+                return encodeErrorResponse(new CapyError("not_implemented", `该端点没有实现：${method} ${url}`))
+              }
+              if (method !== "POST") {
+                return encodeErrorResponse(new CapyError("invalid_request", "chat/completions 只支持 POST", { status: 405 }))
+              }
+
+              let body
+              try {
+                body = await readJsonBody(input, init)
+              } catch (error) {
+                if (error instanceof CapyError) return encodeErrorResponse(error)
+                return encodeErrorResponse(new CapyError("invalid_request", "请求体不是合法 JSON"))
+              }
+              const requestBody = parseChatRequest(body)
+              if (body !== null && typeof body === "object" && !Array.isArray(body)) {
+                const ignored = UNSUPPORTED_PARAMS.filter((name) => body[name] !== undefined)
+                if (ignored.length > 0) logger.warn("请求里不支持的参数已忽略", { params: ignored.join(",") })
+              }
+              const promptTokens = estimateTokensOfMessages(requestBody.messages)
+              const snapshot = await catalog.load(session.accessToken, signal)
+              const modelId = resolveModelId(requestBody.model, snapshot.models)
+              const model = snapshot.models.find((item) => item.id === modelId)
+              const reasoningMode = reasoningModeOf(requestBody, model)
+              const prepared = await collectAttachments(requestBody.messages, {
+                fetchImpl,
+                directFetch: attachmentFetch,
+                ...(signal ? { signal } : {}),
+              })
+              const files = prepared.attachments.length > 0
+                ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
+                : []
+              let activeThreadId = ""
+              const onAbort = () => {
+                if (activeThreadId) void chat.cancel(session, activeThreadId)
+              }
+              signal?.addEventListener("abort", onAbort, { once: true })
+              try {
+                const events = chat.stream(session, {
+                  ...requestBody,
+                  messages: prepared.messages,
+                }, {
+                  ...(signal ? { signal } : {}),
+                  modelId,
+                  ...(reasoningMode ? { reasoningMode } : {}),
+                  ...(files.length > 0 ? { files } : {}),
+                  onThread: (thread) => { activeThreadId = thread.id },
+                  onVariantFallback: () => { minimalGate.markUnsupported(key) },
+                  ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
+                })
+                const meta = {
+                  id: `chatcmpl-${ids.ulid()}`,
+                  model: modelId,
+                  created: Math.floor(clock.now() / 1000),
+                }
+
+                const allowedNames = (requestBody.tools ?? []).map((tool) => tool.function.name)
+                const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
+                if (wantsTools) {
+                  const sniffed = await sniffToolPrefix(events, allowedNames)
+                  if (sniffed.kind === "tool") {
+                    const calls = sniffed.calls.map((call) => ({
+                      id: `call_${ids.ulid()}`,
+                      name: call.name,
+                      arguments: call.arguments,
+                    }))
+                    const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
+                    return requestBody.stream
+                      ? encodeToolCallStream(meta, calls, { promptTokens, completionTokens })
+                      : encodeToolCallCompletion(meta.id, meta.model, meta.created, calls, { promptTokens, completionTokens })
+                  }
+                  if (requestBody.stream) {
+                    return encodeChatStream(sniffed.events, meta, {
+                      promptTokens,
+                      estimateCompletionTokens: estimateTokens,
+                    }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
+                  }
+                  const text = await textOf(sniffed.events)
+                  return encodeCompletion(meta.id, meta.model, meta.created, text, {
+                    promptTokens,
+                    completionTokens: estimateTokens(text),
+                  })
+                }
+
+                if (requestBody.stream) {
+                  return encodeChatStream(events, meta, {
+                    promptTokens,
+                    estimateCompletionTokens: estimateTokens,
+                  }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
+                }
+                const text = await textOf(events)
+                return encodeCompletion(meta.id, meta.model, meta.created, text, {
+                  promptTokens,
+                  completionTokens: estimateTokens(text),
+                })
+              } finally {
+                signal?.removeEventListener("abort", onAbort)
+              }
+            } catch (error) {
+              return encodeErrorResponse(error)
+            }
+          },
+        }
+      },
+
+      async usage(getAuth) {
+        const auth = await getAuth()
+        if (!auth) return { error: "未登录", windows: [] }
+        const usageKey = uidOf(auth)
+        if (!usageKey) return { error: "未登录", windows: [] }
+        let u
+        try {
+          u = await usageCache.readSWR(String(usageKey), () => fetchUsage(auth), { timeoutMs: 10_000 })
         } catch (e) {
-          return { outcome: "failed", message: String(e?.message ?? e) }
+          if (isAuthError(e)) return { error: "Capy 登录已失效，请重新登录", windows: [], signIn: "expired" }
+          return { error: redact(String(e?.message ?? e)), windows: [] }
         }
-      })
+        return u
+      },
+
+      async checkin(getAuth, provider) {
+        const auth = await getAuth()
+        if (!auth) return { outcome: "failed", message: "未登录" }
+        const account = uidOf(auth)
+        if (!account) return { outcome: "failed", message: "未登录" }
+        const key = `${provider?.id || PROVIDER}\n${account}`
+        return checkinLock.run(key, async () => {
+          try {
+            return { outcome: "inactive", message: `${PROVIDER_NAME} 无每日签到` }
+          } catch (e) {
+            return { outcome: "failed", message: String(e?.message ?? e) }
+          }
+        })
+      },
     },
-  },
 
-  // ═══ ⑦ 每账号的模型目录 ═══════════════════════════════════════
-  /**
-   * magpie 为每个账号调一次，在该账号的 scope 和代理里。
-   *
-   * provider.models 是「上次的列表」（models.dev + config 钩子给的）。
-   *
-   * 失败回退的三种方式：
-   *   1. fetch 失败后原样返回 provider.models
-   *   2. 抛异常
-   *   3. 返回自己的列表并设 list[Symbol.for("magpie.fellBack")] = true
-   *
-   * ⚠ 局部成功时**不要**标 fellBack —— 那样 magpie 会整份丢弃。
-   *
-   * 登录态失效 → 抛带 signIn: "expired" 的错误。
-   */
-  provider: {
-    id: PROVIDER,
-
-    async models(provider, { auth } = {}) {
-      const fallback = staticModels()
-      if (!auth || auth.type !== "oauth") return fallback
-
-      try {
-        const live = await fetchLiveModels(auth) // TODO
-        if (!live.length) return fallback
-
-        const out = {}
-        for (const m of live) {
-          // 保留静态表里的配置，只更新 id/name/limit
-          const base = fallback[m.id] ?? Object.values(fallback)[0]
-          out[m.id] = { ...base, id: m.id, name: m.name ?? m.id }
+    provider: {
+      id: providerId,
+      async models(_fallback, { auth } = {}) {
+        if (!auth || auth.type !== "oauth") return initialModels
+        try {
+          return await modelsFor(sessionOfAuth(auth))
+        } catch (error) {
+          if (isAuthError(error)) {
+            throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
+          }
+          return initialModels
         }
-        return out
-      } catch (e) {
-        // 登录被拒 → 标记账号
-        if (/401|unauthorized|expired/i.test(String(e?.message))) {
-          throw Object.assign(new Error("登录已失效"), { signIn: "expired" })
-        }
-        return fallback
-      }
+      },
     },
-  },
 
-  // ═══ ⑧ 每请求加头 ═════════════════════════════════════════════
-  /**
-   * input.sessionID 是 magpie 的会话 id，同一会话多轮不变。
-   * 可以用来做服务端的 session / cache 头。
-   */
-  "chat.headers": async (input, output) => {
-    const id = input?.model?.providerID ?? input?.provider?.info?.id
-    if (id !== PROVIDER || !input?.sessionID) return
-    // 卡片开关在使用点实时读：切换只重拉模型列表、不重跑工厂，缓存下来的值永远是旧的。
-    // 读不到（旧版 magpie）按上面的 `default: true` 走，所以只在明确拨到 off 时才跳过。
-    if (_ctx?.magpie?.option?.(PROVIDER, "session-header") === false) return
-    output.headers["x-xxx-session"] = String(input.sessionID).slice(0, 128)
-  },
+    "chat.headers": async (input, output) => {
+      const id = input?.model?.providerID ?? input?.provider?.info?.id
+      if (id !== providerId || !input?.sessionID) return
+      if (_ctx?.magpie?.option?.(providerId, "session-header") === false) return
+      output.headers[SESSION_HEADER] = String(input.sessionID).slice(0, 128)
+    },
+
+    dispose() {
+      device.close()
+    },
   }
 }
 
-// ── 以下是 TODO，按具体厂商实现 ─────────────────────────────────────
-
-async function startLoginFlow(inputs) {
-  throw new Error("TODO: 实现登录流程")
-}
-
-async function exchangeRefresh(refreshToken) {
-  throw new Error("TODO: 实现 token 刷新")
-}
-
-async function fetchUsage(auth) {
-  throw new Error("TODO: 实现额度查询")
-}
-
-async function doCheckin(auth) {
-  throw new Error("TODO: 实现签到")
-}
-
-async function fetchLiveModels(auth) {
-  throw new Error("TODO: 实现模型目录拉取")
-}
-
-// 供测试引用（⚠ 入口文件不要导出 helper 函数，否则会被当插件调用）
 export const _internal = {
   PROVIDER,
+  PROVIDER_NAME,
   BASE,
-  staticModels,
+  SDK,
+  ICON,
+  SESSION_HEADER,
   MODELS,
+  staticModels,
+  toMagpieModel,
+  clientFeatures,
+  clientHeaders,
+  newClientId,
+  normalizeClientId,
+  deriveClientId,
+  UA,
+  FALLBACK_DESKTOP_VERSION,
+  authRecordOf,
+  sessionOfAuth,
+  CapyError,
+  isAuthError,
+  encodeErrorResponse,
 }

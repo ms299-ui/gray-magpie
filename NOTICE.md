@@ -1,7 +1,6 @@
 # NOTICE
 
-本项目的部分**协议原语与工程模式**提炼自以下以 MIT 许可发布的项目。实现已改写为厂商无关的通用版本：
-没有复制厂商域名、签名算法、登录页选择器、模型目录或额度表。
+本项目的部分**协议原语与工程模式**提炼自以下以 MIT 许可发布的项目。通用模块已改写为厂商无关的版本；Capy 专用协议实现来自文末列出的参考仓库，并按各自许可转写或参考。
 
 ## magpie-community/plugins
 
@@ -57,4 +56,17 @@
 - `magpie-wps-lingxi` — https://github.com/providers-aaaa/magpie-wps-lingxi（MIT，KevinFX-code and contributors）
   - 空闲超时只摘除等待者、在飞数据块进入队列且 done/error 可重放（`src/stream-reader.mjs`）；usage 旧值立即返回并后台单飞刷新（`src/usage-cache.mjs`）
 
-以上项目的版权归各自作者所有，按 MIT 许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。
+## Capy 协议参考与移植来源
+
+- [baiz329/magpie-capy-server](https://github.com/baiz329/magpie-capy-server)
+  - 许可：MIT（Copyright (c) 2026 baijiu666；Modifications Copyright (c) 2026 baiz329）
+  - 吸收内容：`src/capy/**` 的协议实现由该仓库的 TypeScript 源码按 MIT 许可转写为 ESM，包括 Clerk 换票、`/app` 客户端、公共 API 客户端、无头设备隧道、机器工具路径约束、SSE 归一化、工具调用桥、附件上传、模型目录、额度窗口、错误分类、代理与脱敏。转写后按 Capy 桌面端 0.13.1 的逆向结论修改了 UA、`x-capy-client-features`、`x-capy-client-id`、`createJam` 载荷、设备隧道 hello、错误码映射与客户端 ID 持久化。
+  - 该仓库 README 明确警告：作者使用该实现时 Capy 账号已被封，建议只使用小号。
+- [baijiu666/magpie-Capy](https://github.com/baijiu666/magpie-Capy)
+  - 许可：MIT
+  - 说明：`magpie-capy-server` 的上游项目，协议结论来源之一。
+- [miludeerforest/Capy2API](https://github.com/miludeerforest/Capy2API)
+  - 许可：仓库未附许可证文件；本项目未复制其代码。
+  - 参考内容：Clerk `GET /v1/client` 会话发现、`/app` 接口与 realtime 轮询行为；仅作为协议行为参考，相关实现为本项目独立编写。
+
+以上项目的版权归各自作者所有，按各自许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。

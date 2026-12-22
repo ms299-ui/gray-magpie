@@ -4,13 +4,13 @@
 //   针脚模块只关心「怎么填这一个针脚」，厂商信息全在这儿。
 
 /** 厂商 id：agent 用 `<id>/<model>` 命名，改完全世界都要跟着改 */
-export const PROVIDER = "xxx"
+export const PROVIDER = "capy"
 
 /** 卡片上显示的供应商名：必须 <中文> <English>，英文照抄厂商官方品牌写法 */
-export const PROVIDER_NAME = "⚠ 未命名供应商 Unnamed Provider"
+export const PROVIDER_NAME = "Capy Desktop 助手"
 
 /** 上游 API 基址 */
-export const BASE = "https://api.xxx.example/v1"
+export const BASE = "https://api.capy.ai/api/v1"
 
 /**
  * 决定 API 形状，别乱选：
@@ -22,7 +22,7 @@ export const BASE = "https://api.xxx.example/v1"
 export const SDK = "@ai-sdk/openai-compatible"
 
 /** api_key 只活几分钟/几小时时，提前多久换 */
-export const REFRESH_LEAD_MS = 5 * 60_000
+export const REFRESH_LEAD_MS = 24 * 3600_000
 
 /**
  * 图标 —— **两处必须一致**，缺一份就有地方显示灰方块：
@@ -31,7 +31,7 @@ export const REFRESH_LEAD_MS = 5 * 60_000
  * 见 HOOKS.md「插件自己的图标」。
  */
 export const ICON =
-  "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMWYyOTM3Ii8+PHRleHQgeD0iNjQiIHk9Ijg0IiBmb250LXNpemU9IjYwIiBmb250LWZhbWlseT0ic3lzdGVtLXVpLHNhbnMtc2VyaWYiIGZvbnQtd2VpZ2h0PSI3MDAiIGZpbGw9IiM2MGE1ZmEiIHRleHQtYW5jaG9yPSJtaWRkbGUiPkE8L3RleHQ+PC9zdmc+"
+  "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNTllMGIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlYTU4MGMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTExODI3Ii8+PGNpcmNsZSBjeD0iNjQiIGN5PSI2NCIgcj0iNDIiIGZpbGw9InVybCgjZykiLz48dGV4dCB4PSI2NCIgeT0iODIiIGZvbnQtc2l6ZT0iNTQiIGZvbnQtZmFtaWx5PSJzeXN0ZW0tdWksc2Fucy1zZXJpZiIgZm9udC13ZWlnaHQ9IjgwMCIgZmlsbD0iI2ZmZmZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+QzwvdGV4dD48L3N2Zz4="
 
 // ── 模型表 ────────────────────────────────────────────────────────────
 //
@@ -45,8 +45,8 @@ export const ICON =
 
 /** [id, 显示名, 上下文窗口, reasoning 档位] */
 export const MODELS = [
-  ["model-a", "Model A", 200_000, ["low", "high"]],
-  ["model-b", "Model B", 1_000_000],
+  ["anthropic/claude-fable-5", "Claude Fable 5", 200_000, ["low", "medium", "high", "xhigh", "max"]],
+  ["openai/gpt-5.4", "GPT-5.4", 400_000, ["low", "medium", "high", "xhigh"]],
 ]
 
 /** 静态模型表（未登录 / 拉取失败时兜底，必须有内容） */
@@ -62,15 +62,15 @@ export function staticModels() {
       limit: { context, output: 64_000 },
       // config 钩子的静态模型走 modalities；capabilities.input 是 provider.models 路径的字段。
       // 两个都写，避免「只写 capabilities 而 config 路径读不到模态」。
-      modalities: { input: ["text"], output: ["text"] },
+      modalities: { input: ["text", "image"], output: ["text"] },
       capabilities: {
-        temperature: true,
+        temperature: false,
         reasoning: Array.isArray(efforts) && efforts.length > 0,
         toolcall: true,
-        attachment: false,
+        attachment: true,
         // HOOKS 十一之三：五个模态键必须显式写布尔（省略 image ≠ text）
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true },
+        input: { text: true, image: true, audio: false, video: false, pdf: true },
+        output: { text: true, image: false, audio: false, video: false, pdf: false },
       },
       ...(efforts?.length ? { variants: Object.fromEntries(efforts.map((e) => [e, {}])) } : {}),
     }

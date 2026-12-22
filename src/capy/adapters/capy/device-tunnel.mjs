@@ -1,0 +1,1362 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { accountKey } from "../../domain/account.mjs";
+import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
+import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
+import { ulid } from "../platform/ulid.mjs";
+import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
+import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
+import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
+import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
+const HEADLESS_NAME = "magpie-headless";
+const READY_TIMEOUT_MS = 15000;
+const CONNECT_POLL_MS = 400;
+const STATE_VERSION = 1;
+const MAX_READ_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES = 32 * 1024 * 1024;
+const MAX_CONCURRENT_STREAMS = 16;
+const STREAM_IDLE_TIMEOUT_MS = 60000;
+const BASH_OUTPUT_LIMIT = 4 * 1024 * 1024;
+const AUDIT_COMMAND_LIMIT = 200;
+const PING_INTERVAL_MS = 10000;
+const SUSPENDED_BACKOFF_MS = 60000;
+export function newInstallId() {
+  return `inst_${randomUUID().replaceAll("-", "")}`;
+}
+function deviceOs() {
+  if (process.platform === "win32")
+    return "win32";
+  if (process.platform === "darwin")
+    return "darwin";
+  return "linux";
+}
+function deviceArch() {
+  return process.arch === "arm64" ? "arm64" : "x86_64";
+}
+const HARDWARE_INVALID = new Set([
+  "",
+  "none",
+  "n/a",
+  "na",
+  "invalid",
+  "default string",
+  "not specified",
+  "not applicable",
+  "system product name",
+  "system manufacturer",
+  "system version",
+  "to be filled by o.e.m.",
+  "to be filled by oem",
+  "o.e.m.",
+  "oem",
+  "unknown"
+]);
+const HARDWARE_CLOUD_VENDORS = [
+  "amazon ec2",
+  "google",
+  "digitalocean",
+  "hetzner",
+  "linode",
+  "akamai",
+  "vultr",
+  "oracle cloud",
+  "alibaba cloud",
+  "scaleway",
+  "ovh"
+];
+const HARDWARE_LAPTOP_CHASSIS = new Set([8, 9, 10, 11, 12, 14, 30, 31, 32]);
+const HARDWARE_DESKTOP_CHASSIS = new Set([3, 4, 5, 6, 7, 13, 15, 16, 24, 34, 35, 36]);
+const HARDWARE_SERVER_CHASSIS = new Set([17, 23, 25, 28, 29]);
+const WINDOWS_HARDWARE_SCRIPT = [
+  "$cs = Get-CimInstance Win32_ComputerSystem",
+  "$csp = Get-CimInstance Win32_ComputerSystemProduct",
+  "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1",
+  "$enc = Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1",
+  "$os = Get-CimInstance Win32_OperatingSystem",
+  "[pscustomobject]@{ vendor = $cs.Manufacturer; model = $cs.Model; version = $csp.Version; pcSystemType = $cs.PCSystemType; chassis = @($enc.ChassisTypes); chip = $cpu.Name; osName = $os.Caption; osVersion = $os.Version } | ConvertTo-Json -Compress"
+].join("; ");
+let windowsHardwareProbePromise = null;
+
+function hardwareText(value) {
+  const text = String(value ?? "")
+    .replace(/[\p{Cc}\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!text || HARDWARE_INVALID.has(text.toLowerCase()))
+    return "";
+  return text.slice(0, 128);
+}
+export function hardwareInfo() {
+  const cpus = os.cpus();
+  const chip = hardwareText(cpus[0]?.model);
+  const cpuCores = cpus.length > 0 ? cpus.length : undefined;
+  const memoryBytes = os.totalmem() > 0 ? os.totalmem() : undefined;
+  const osName = hardwareText(os.version() || os.type());
+  const osVersion = hardwareText(os.release());
+  return {
+    ...chip ? { chip } : {},
+    ...cpuCores ? { cpuCores } : {},
+    ...memoryBytes ? { memoryBytes } : {},
+    ...osName ? { osName } : {},
+    ...osVersion ? { osVersion } : {}
+  };
+}
+function windowsPowerShellPath() {
+  const root = String(process.env.SystemRoot ?? process.env.WINDIR ?? "").trim();
+  if (root && /^(?:[A-Za-z]:[\\/]|\\\\)/u.test(root))
+    return path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return "powershell.exe";
+}
+function runWindowsHardwareProbe() {
+  return new Promise((resolve) => {
+    try {
+      execFile(windowsPowerShellPath(), ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_HARDWARE_SCRIPT], {
+        timeout: 4000,
+        windowsHide: true,
+        maxBuffer: 1 << 20,
+        encoding: "utf8"
+      }, (error, stdout) => {
+        if (error) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout ?? "").trim());
+          resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null);
+        } catch {
+          resolve(null);
+        }
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+function hardwareNumbers(value) {
+  const list = Array.isArray(value) ? value : [value];
+  return list.map((item) => Number(item)).filter((item) => Number.isFinite(item));
+}
+function windowsFormFactor(vendor, chassis, pcSystemType) {
+  if (HARDWARE_CLOUD_VENDORS.some((prefix) => vendor.toLowerCase().startsWith(prefix)))
+    return "cloud";
+  if (chassis.some((code) => HARDWARE_SERVER_CHASSIS.has(code)))
+    return "server";
+  if (chassis.some((code) => HARDWARE_LAPTOP_CHASSIS.has(code)))
+    return "laptop";
+  if (chassis.some((code) => HARDWARE_DESKTOP_CHASSIS.has(code)))
+    return "desktop";
+  if (pcSystemType === 2 || pcSystemType === 8)
+    return "laptop";
+  if (pcSystemType === 4 || pcSystemType === 5 || pcSystemType === 7)
+    return "server";
+  if (pcSystemType === 1 || pcSystemType === 3)
+    return "desktop";
+  return "";
+}
+function mergeWindowsHardware(base, probe) {
+  const vendor = hardwareText(probe.vendor);
+  const rawModel = hardwareText(probe.model);
+  const version = hardwareText(probe.version);
+  const lenovoModel = vendor.toLowerCase() === "lenovo" ? version : "";
+  const model = lenovoModel || rawModel;
+  const modelIdentifier = lenovoModel ? rawModel : "";
+  const formFactor = windowsFormFactor(vendor, hardwareNumbers(probe.chassis), Number(probe.pcSystemType));
+  const chip = hardwareText(probe.chip) || base.chip || "";
+  const osName = hardwareText(probe.osName) || base.osName || "";
+  const osVersion = hardwareText(probe.osVersion) || base.osVersion || "";
+  return {
+    ...formFactor ? { formFactor } : {},
+    ...vendor ? { vendor } : {},
+    ...model ? { model } : {},
+    ...modelIdentifier ? { modelIdentifier } : {},
+    ...chip ? { chip } : {},
+    ...base.cpuCores ? { cpuCores: base.cpuCores } : {},
+    ...base.memoryBytes ? { memoryBytes: base.memoryBytes } : {},
+    ...osName ? { osName } : {},
+    ...osVersion ? { osVersion } : {}
+  };
+}
+export async function probeHardware(options = {}) {
+  const base = hardwareInfo();
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32")
+    return base;
+  let probe = options.probe;
+  if (probe === undefined) {
+    if (!windowsHardwareProbePromise) {
+      windowsHardwareProbePromise = runWindowsHardwareProbe().then((result) => {
+        if (!result)
+          windowsHardwareProbePromise = null;
+        return result;
+      }).catch(() => {
+        windowsHardwareProbePromise = null;
+        return null;
+      });
+    }
+    probe = await windowsHardwareProbePromise;
+  }
+  return probe && typeof probe === "object" && !Array.isArray(probe) ? mergeWindowsHardware(base, probe) : base;
+}
+export function defaultDeviceName() {
+  const override = String(process.env.MAGPIE_CAPY_DEVICE_NAME ?? "").trim();
+  if (override)
+    return override.slice(0, 80);
+  let host = "";
+  try {
+    host = os.hostname();
+  } catch {}
+  let user = "";
+  try {
+    user = os.userInfo().username;
+  } catch {}
+  if (!user)
+    user = String(process.env.USERNAME ?? process.env.USER ?? "").trim();
+  const raw = host || user || "capy-headless";
+  return raw.replace(/[^A-Za-z0-9._@-]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 80) || "capy-headless";
+}
+export function resolveWorktreeBase(explicit) {
+  const raw = explicit?.trim() || process.env.MAGPIE_CAPY_WORKTREE_BASE?.trim() || "";
+  if (!raw)
+    return path.join(os.homedir(), ".capy", "worktrees");
+  if (raw.startsWith("~/"))
+    return path.join(os.homedir(), raw.slice(2));
+  return raw;
+}
+function stateDir() {
+  const override = String(process.env.MAGPIE_CAPY_STATE_DIR ?? "").trim();
+  if (override)
+    return path.resolve(override);
+  if (process.platform === "win32") {
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "magpie-capy-desktop");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "magpie-capy-desktop");
+  }
+  return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "magpie-capy-desktop");
+}
+
+export class FileSecretStore {
+  baseDir;
+  onWarn;
+  prepared = false;
+  warnedPlaintext = false;
+  constructor(baseDir = stateDir(), options = {}) {
+    this.baseDir = baseDir;
+    this.onWarn = options.onWarn;
+  }
+  async load(account) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(this.fileOf(account), "utf8"));
+      if (doc.version !== STATE_VERSION)
+        return null;
+      const orgId = String(doc.orgId ?? "");
+      const deviceId = String(doc.deviceId ?? "");
+      const name = String(doc.name ?? HEADLESS_NAME);
+      const installId = typeof doc.installId === "string" ? doc.installId.trim() : "";
+      const token = typeof doc.token === "string" ? doc.token : typeof doc.tokenCiphertext === "string" ? (await dpapiUnprotect(Buffer.from(doc.tokenCiphertext, "base64"))).toString("utf8") : "";
+      if (!orgId || !deviceId || !token.startsWith("capyd_"))
+        return null;
+      return { orgId, deviceId, name, token, ...installId ? { installId } : {} };
+    } catch {
+      return null;
+    }
+  }
+  async save(account, credential) {
+    this.prepare();
+    const file = this.fileOf(account);
+    const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    const secret = process.platform === "win32" ? { tokenCiphertext: await dpapiProtect(credential.token) } : { token: credential.token };
+    fs.writeFileSync(tmp, JSON.stringify({
+      version: STATE_VERSION,
+      orgId: credential.orgId,
+      deviceId: credential.deviceId,
+      name: credential.name,
+      ...credential.installId ? { installId: credential.installId } : {},
+      ...secret
+    }, null, 2), { mode: 384 });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmp, 384);
+      } catch {}
+    }
+    fs.renameSync(tmp, file);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(file, 384);
+      } catch {}
+    }
+    this.warnPlaintextOnce(file);
+  }
+  async clear(account) {
+    try {
+      fs.unlinkSync(this.fileOf(account));
+    } catch {}
+  }
+  prepare() {
+    if (this.prepared)
+      return;
+    this.prepared = true;
+    try {
+      fs.mkdirSync(this.baseDir, { recursive: true, mode: 448 });
+    } catch {}
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(this.baseDir, 448);
+      } catch {}
+    }
+    this.cleanupTemps();
+  }
+  cleanupTemps() {
+    let names;
+    try {
+      names = fs.readdirSync(this.baseDir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".tmp"))
+        continue;
+      try {
+        fs.unlinkSync(path.join(this.baseDir, name));
+      } catch {}
+    }
+  }
+  warnPlaintextOnce(file) {
+    if (this.warnedPlaintext || process.platform === "win32")
+      return;
+    this.warnedPlaintext = true;
+    this.onWarn?.(`设备 token 以明文保存在 ${file}（非 Windows 没有 DPAPI；目录 0700、文件 0600 已设置）`);
+  }
+  fileOf(account) {
+    const safe = account.replace(/[^A-Za-z0-9._-]+/gu, "_").slice(0, 120);
+    return path.join(this.baseDir, `headless-${safe}.json`);
+  }
+}
+function headerValue(headers, name) {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === wanted)
+      return String(value);
+  }
+  return "";
+}
+function encodeDataFrame(streamId, body) {
+  const frame = Buffer.alloc(4 + body.length);
+  frame.writeUInt32BE(streamId >>> 0, 0);
+  body.copy(frame, 4);
+  return frame;
+}
+function decodeDataFrame(bytes) {
+  if (bytes.length < 4)
+    return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { streamId: view.getUint32(0), body: bytes.subarray(4) };
+}
+function ok(result) {
+  return { status: "succeeded", result };
+}
+function fail(code, message) {
+  return { status: "failed", error: { code, message } };
+}
+function fileFailure(error) {
+  const code = error?.code;
+  const message = error instanceof Error ? error.message : String(error);
+  if (code === "ENOENT")
+    return fail("MachineServer.FileError", `not-found: ${message}`);
+  if (code === "EISDIR")
+    return fail("MachineServer.FileError", `is-directory: ${message}`);
+  if (code === "EACCES" || code === "EPERM")
+    return fail("MachineServer.FileError", `permission-denied: ${message}`);
+  return fail("MachineServer.FileError", `other: ${message}`);
+}
+function contextOf(value) {
+  if (typeof value === "string") {
+    const base = path.resolve(value);
+    return { base, root: base };
+  }
+  const base = path.resolve(value.base);
+  const root = path.resolve(value.root || value.base);
+  return { ...value, base, root };
+}
+function sha256OfText(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
+function sha256OfFile(file) {
+  const hash = createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  try {
+    for (;; ) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0)
+        break;
+      hash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+const BASH_ENV_ALLOW = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "USERNAME",
+  "USERPROFILE",
+  "SHELL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "SystemRoot",
+  "SystemDrive",
+  "WINDIR",
+  "ComSpec",
+  "PATHEXT",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMW6432",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS"
+];
+const BASH_ENV_DENY = /(?:key|token|secret|password|passwd|credential|auth|cookie|capy|magpie|proxy|api)/iu;
+function bashEnv(source) {
+  const env = {};
+  for (const name of BASH_ENV_ALLOW) {
+    const value = source[name];
+    if (typeof value === "string" && value && !BASH_ENV_DENY.test(name))
+      env[name] = value;
+  }
+  return {
+    ...env,
+    PS1: "",
+    NO_COLOR: "1",
+    TERM: "dumb",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    PAGER: "cat",
+    GIT_PAGER: "cat",
+    GH_PAGER: "cat",
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  };
+}
+function summarizeCommand(command) {
+  const text = command.replace(/\s+/gu, " ").trim();
+  return text.length > AUDIT_COMMAND_LIMIT ? `${text.slice(0, AUDIT_COMMAND_LIMIT)}…` : text;
+}
+function killProcessGroup(child, detached) {
+  const pid = child.pid;
+  if (detached && typeof pid === "number") {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {}
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {}
+  if (process.platform === "win32" && pid) {
+    try {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).unref();
+    } catch {}
+  }
+}
+async function runBash(params, ctx) {
+  const command = String(params.command ?? "");
+  if (!command.trim())
+    return fail("MachineServer.Bash", "bash command is empty");
+  const timeoutSeconds = Math.max(1, Math.min(600, Number(params.timeoutSeconds) || 120));
+  const runCwd = path.resolve(ctx.root || ctx.base);
+  try {
+    fs.mkdirSync(runCwd, { recursive: true, mode: 448 });
+  } catch {}
+  const shell = String(ctx.shell ?? process.env.MAGPIE_CAPY_BASH ?? "").trim() || "bash";
+  const env = bashEnv(ctx.env ?? process.env);
+  const startedAt = (ctx.now ?? Date.now)();
+  const detached = process.platform !== "win32";
+  return await new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    let child;
+    try {
+      child = spawn(shell, ["-c", command], { cwd: runCwd, env, windowsHide: true, detached });
+    } catch (error) {
+      resolve(fail("MachineServer.Bash", `Failed to start bash: ${error instanceof Error ? error.message : String(error)}`));
+      return;
+    }
+    const append = (current, chunk) => {
+      if (current.length >= BASH_OUTPUT_LIMIT)
+        return current;
+      return current + chunk.toString("utf8").slice(0, BASH_OUTPUT_LIMIT - current.length);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup(child, detached);
+    }, timeoutSeconds * 1000);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk) => {
+      stdout = append(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr = append(stderr, chunk);
+    });
+    child.on("error", (error) => {
+      if (settled)
+        return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(fail("MachineServer.Bash", `Failed to start bash: ${error.message}`));
+    });
+    child.on("close", (code) => {
+      if (settled)
+        return;
+      settled = true;
+      clearTimeout(timer);
+      const exitCode = typeof code === "number" ? code : -1;
+      const durationMs = (ctx.now ?? Date.now)() - startedAt;
+      try {
+        ctx.audit?.({
+          handler: "bash",
+          command: summarizeCommand(command),
+          durationMs,
+          exitCode
+        });
+      } catch {}
+      resolve(ok({
+        kind: "bash",
+        stdout,
+        stderr,
+        exitCode,
+        durationMs,
+        timedOut,
+        isError: timedOut || exitCode !== 0,
+        ...timedOut ? { landingNote: "Command timed out and was stopped." } : {}
+      }));
+    });
+  });
+}
+function confineOrRefuse(root, raw, options = {}) {
+  const confined = confine(root, raw, {
+    ...options.mustExist ? { mustExist: true } : {},
+    ...options.denySymlinkTarget ? { denySymlinkTarget: true } : {}
+  });
+  if (confined.ok)
+    return { ok: true, real: confined.real };
+  const code = confined.reason === "not found" ? "MachineServer.FileError" : "MachineServer.Refused";
+  return fail(code, confined.reason);
+}
+export function writeFileSafely(file, content) {
+  const dir = path.dirname(file);
+  const tmp = path.join(dir, `.capy-tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 384 });
+  try {
+    try {
+      if (fs.lstatSync(file).isSymbolicLink()) {
+        throw Object.assign(new Error("refusing to write through symlink"), { code: "ELOOP" });
+      }
+    } catch (error) {
+      if (error?.code === "ENOENT") {} else {
+        throw error;
+      }
+    }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw error;
+  }
+}
+function sizeOf(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return null;
+  }
+}
+function truncateLine(line, maxChars) {
+  const points = Array.from(line);
+  return points.length > maxChars ? `${points.slice(0, maxChars).join("")}... (line truncated to ${maxChars} chars)` : line;
+}
+export async function machineResult(handler, params, context) {
+  const ctx = contextOf(context);
+  const capability = ctx.capability ?? "files";
+  const refusal = refusalFor(handler, capability);
+  if (refusal)
+    return fail("MachineServer.Unavailable", refusal);
+  if (handler === "worktree_ensure") {
+    const requested = String(params.root ?? "");
+    let root = "";
+    let created = false;
+    if (requested) {
+      const confined = confineOrRefuse(ctx.base, requested);
+      if ("status" in confined)
+        return confined;
+      root = confined.real;
+      created = !fs.existsSync(root);
+      try {
+        fs.mkdirSync(root, { recursive: true, mode: 448 });
+      } catch (error) {
+        return fileFailure(error);
+      }
+    }
+    return ok({ root, created, checkouts: [] });
+  }
+  if (handler === "worktree_list") {
+    const entries = [];
+    try {
+      for (const item of fs.readdirSync(ctx.base, { withFileTypes: true })) {
+        if (!item.isDirectory())
+          continue;
+        entries.push({ name: item.name, path: path.join(ctx.base, item.name) });
+      }
+    } catch (error) {
+      return fileFailure(error);
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    return ok({ kind: "worktree_list", entries });
+  }
+  if (handler === "bash")
+    return await runBash(params, ctx);
+  if (handler === "read") {
+    const confined = confineOrRefuse(ctx.root, params.path);
+    if ("status" in confined)
+      return confined;
+    try {
+      const stat = fs.statSync(confined.real);
+      if (stat.isDirectory())
+        return fail("MachineServer.FileError", `is-directory: ${confined.real}`);
+      if (stat.size > MAX_READ_BYTES) {
+        return ok({ kind: "too-large", sizeBytes: stat.size, bytes: stat.size, isError: true });
+      }
+      const text = fs.readFileSync(confined.real, "utf8");
+      const offset = Math.max(1, Number(params.offset) || 1);
+      const limit = Math.max(1, Math.min(1e4, Number(params.limit) || 2000));
+      const maxChars = Math.max(200, Math.min(1e5, Number(params.maxChars) || 20000));
+      const all = text.split(/\r?\n/u);
+      const content = all.slice(offset - 1, offset - 1 + limit).map((line) => truncateLine(line, maxChars)).join(`
+`);
+      return ok({ kind: "read", path: confined.real, content, offset, totalLines: all.length, isError: false });
+    } catch (error) {
+      return fileFailure(error);
+    }
+  }
+  if (handler === "write") {
+    const confined = confineOrRefuse(ctx.root, params.path, { denySymlinkTarget: true });
+    if ("status" in confined)
+      return confined;
+    try {
+      const content = String(params.content ?? "");
+      fs.mkdirSync(path.dirname(confined.real), { recursive: true, mode: 448 });
+      writeFileSafely(confined.real, content);
+      return ok({ kind: "write", path: confined.real, bytes: Buffer.byteLength(content), isError: false });
+    } catch (error) {
+      return fileFailure(error);
+    }
+  }
+  if (handler === "edit") {
+    const confined = confineOrRefuse(ctx.root, params.path, { mustExist: true, denySymlinkTarget: true });
+    if ("status" in confined)
+      return confined;
+    try {
+      const oldString = String(params.oldString ?? "");
+      const newString = String(params.newString ?? "");
+      if (!oldString || oldString === newString) {
+        return fail("MachineServer.FileError", "oldString must be non-empty and differ from newString");
+      }
+      const size = sizeOf(confined.real) ?? 0;
+      if (size > MAX_READ_BYTES)
+        return fail("MachineServer.FileError", `file too large: ${size} bytes`);
+      const text = fs.readFileSync(confined.real, "utf8");
+      const count = text.split(oldString).length - 1;
+      if (count === 0)
+        return fail("MachineServer.FileError", `The text was not found in ${String(params.path)}`);
+      if (count > 1 && params.replaceAll !== true) {
+        return fail("MachineServer.FileError", `Found ${count} occurrences; provide more context or replaceAll`);
+      }
+      const next = text.split(oldString).join(newString);
+      writeFileSafely(confined.real, next);
+      return ok({ kind: "edit", path: confined.real, replacements: count, isError: false });
+    } catch (error) {
+      return fileFailure(error);
+    }
+  }
+  if (handler === "file_read") {
+    const confined = confineOrRefuse(ctx.root, params.path);
+    if ("status" in confined)
+      return confined;
+    if (!fs.existsSync(confined.real))
+      return ok({ kind: "missing", isError: false });
+    try {
+      const stat = fs.statSync(confined.real);
+      if (stat.size > MAX_READ_BYTES) {
+        return ok({ kind: "too-large", sizeBytes: stat.size, bytes: stat.size, isError: true });
+      }
+      const text = fs.readFileSync(confined.real, "utf8");
+      return ok({ kind: "read", path: confined.real, content: { text }, sha: sha256OfText(text), isError: false });
+    } catch (error) {
+      return fileFailure(error);
+    }
+  }
+  if (handler === "file_write") {
+    const confined = confineOrRefuse(ctx.root, params.path, { denySymlinkTarget: true });
+    if ("status" in confined)
+      return confined;
+    try {
+      const content = String(params.content ?? "");
+      const size = sizeOf(confined.real) ?? 0;
+      if (size > MAX_READ_BYTES)
+        return fail("MachineServer.FileError", `file too large: ${size} bytes`);
+      const currentSha = fs.existsSync(confined.real) ? sha256OfFile(confined.real) : null;
+      const baseSha = typeof params.baseSha === "string" ? params.baseSha : null;
+      if (baseSha !== null && currentSha !== baseSha) {
+        return ok({ kind: "conflict", currentSha, isError: false });
+      }
+      fs.mkdirSync(path.dirname(confined.real), { recursive: true, mode: 448 });
+      writeFileSafely(confined.real, content);
+      return ok({ kind: "written", sha: sha256OfText(content), bytes: Buffer.byteLength(content), isError: false });
+    } catch (error) {
+      return fileFailure(error);
+    }
+  }
+  return fail("MachineServer.Unavailable", `无头设备未实现 ${handler || "unknown"}；浏览器/computer 等工具不会执行。`);
+}
+
+export class HeadlessDevice {
+  credential;
+  WebSocketImpl;
+  worktreeBase;
+  capability;
+  audit;
+  hardware;
+  ws = null;
+  ready = false;
+  connectPromise = null;
+  readyResolve = null;
+  readyReject = null;
+  streams = new Map;
+  roots = new JamRootRegistry;
+  pingTimer = null;
+  constructor(options) {
+    this.credential = options.credential;
+    const Impl = options.WebSocketImpl ?? globalThis.WebSocket;
+    if (typeof Impl !== "function") {
+      throw new CapyError("upstream_unavailable", "当前运行时没有 WebSocket（需要 Bun / Node 22+）");
+    }
+    this.WebSocketImpl = Impl;
+    this.worktreeBase = resolveWorktreeBase(options.worktreeBase);
+    this.capability = options.capability ?? "files";
+    this.audit = options.audit;
+    this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
+  }
+  get info() {
+    return {
+      id: this.credential.deviceId,
+      name: this.credential.name,
+      connected: this.ready
+    };
+  }
+  async ensure(timeoutMs = READY_TIMEOUT_MS) {
+    if (this.ready && this.ws?.readyState === 1)
+      return;
+    if (this.connectPromise)
+      return await this.connectPromise;
+    this.connectPromise = this.connect(timeoutMs);
+    try {
+      await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
+    }
+  }
+  close() {
+    this.ready = false;
+    this.clearPing();
+    try {
+      this.ws?.close(1000, "headless closed");
+    } catch {}
+    this.ws = null;
+  }
+  clearPing() {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+  startPing() {
+    this.clearPing();
+    this.pingTimer = setInterval(() => {
+      this.send({ type: "ping" });
+    }, PING_INTERVAL_MS);
+    this.pingTimer.unref?.();
+  }
+  async connect(timeoutMs) {
+    this.ready = false;
+    const old = this.ws;
+    if (old) {
+      try {
+        old.close(1000, "headless reconnect");
+      } catch {}
+      this.ws = null;
+    }
+    const hardware = this.hardware ?? await probeHardware();
+    let ws;
+    try {
+      ws = new this.WebSocketImpl(DEVICE_TUNNEL, {
+        headers: {
+          authorization: `Bearer ${this.credential.token}`,
+          "user-agent": UA,
+          "x-capy-device-sso-refusal": "1"
+        }
+      });
+    } catch (error) {
+      throw tunnelError(error, "连接 Capy 设备隧道失败");
+    }
+    this.ws = ws;
+    ws.binaryType = "arraybuffer";
+    const ready = new Promise((resolve, reject) => {
+      this.readyResolve = resolve;
+      this.readyReject = reject;
+    });
+    const timer = setTimeout(() => {
+      if (this.ws !== ws)
+        return;
+      const failure = new Error(`连接 Capy 设备隧道超时（${Math.round(timeoutMs / 1000)}s）`);
+      failure.code = "device_connect_timeout";
+      this.readyReject?.(failure);
+      try {
+        ws.close(4000, "ready timeout");
+      } catch {}
+    }, Math.max(3000, timeoutMs));
+    timer.unref?.();
+    ws.addEventListener("open", () => {
+      if (this.ws !== ws)
+        return;
+      this.send({
+        type: "hello",
+        contractVersion: CONTRACT_VERSION,
+        deviceId: this.credential.deviceId,
+        hostname: this.credential.name || defaultDeviceName(),
+        os: deviceOs(),
+        workspaces: [],
+        worktreeBase: this.worktreeBase,
+        clientVersion: `desktop ${FALLBACK_DESKTOP_VERSION}`,
+        ...Object.keys(hardware).length > 0 ? { hardware } : {},
+        desktop: true,
+        ...this.credential.installId ? { installId: this.credential.installId } : {}
+      });
+    });
+    ws.addEventListener("message", (event) => {
+      if (this.ws !== ws)
+        return;
+      this.onMessage(event);
+    });
+    ws.addEventListener("close", (event) => {
+      if (this.ws !== ws)
+        return;
+      this.ready = false;
+      this.ws = null;
+      this.clearPing();
+      clearTimeout(timer);
+      if (!this.readyResolve)
+        return;
+      const reason = String(event.reason || "");
+      const rejected = [4001, 4003, 4401, 4403].includes(Number(event.code)) || /auth|token|unauthor|forbidden/iu.test(reason);
+      const failure = new Error(`Capy 设备隧道已关闭（${event.code}${reason ? `：${reason}` : ""}）`);
+      failure.code = rejected ? "device_token_rejected" : "device_connect_failed";
+      this.readyReject?.(failure);
+    });
+    ws.addEventListener("error", () => {
+      if (this.ws !== ws)
+        return;
+      this.clearPing();
+      const failure = new Error("Capy 设备隧道连接失败");
+      failure.code = "device_connect_failed";
+      this.readyReject?.(failure);
+    });
+    try {
+      await ready;
+    } finally {
+      clearTimeout(timer);
+      this.readyResolve = null;
+      this.readyReject = null;
+    }
+    this.ready = true;
+  }
+  send(frame) {
+    if (!this.ws || this.ws.readyState !== 1)
+      return false;
+    try {
+      this.ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  sendBinary(bytes) {
+    if (!this.ws || this.ws.readyState !== 1)
+      return;
+    try {
+      this.ws.send(bytes);
+    } catch {}
+  }
+  onMessage(event) {
+    if (typeof event.data === "string") {
+      this.onControl(event.data);
+      return;
+    }
+    const raw = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : ArrayBuffer.isView(event.data) ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength) : null;
+    if (!raw)
+      return;
+    const frame = decodeDataFrame(raw);
+    if (!frame)
+      return;
+    const stream = this.streams.get(frame.streamId);
+    if (!stream)
+      return;
+    stream.chunks.push(frame.body);
+    stream.bytes += frame.body.length;
+    if (stream.bytes > MAX_STREAM_BYTES) {
+      this.dropStream(stream, "MachineServer.Refused", `请求体超过 ${Math.round(MAX_STREAM_BYTES / (1024 * 1024))} MB 上限`);
+      return;
+    }
+    const length = Number(headerValue(stream.headers, "content-length") || 0);
+    if (length > 0 && stream.bytes >= length)
+      this.runStream(stream);
+  }
+  onControl(text) {
+    let frame;
+    try {
+      frame = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const type = String(frame.type ?? "");
+    if (type === "ping") {
+      this.send({ type: "pong" });
+      return;
+    }
+    if (type === "session-config") {
+      const frameOrgId = typeof frame.orgId === "string" ? frame.orgId.trim() : "";
+      if (frameOrgId && frameOrgId !== this.credential.orgId) {
+        const failure = new CapyError("device_pair_failed", `Capy 隧道下发的组织（${frameOrgId}）与配对组织（${this.credential.orgId}）不一致`);
+        this.readyReject?.(failure);
+        try {
+          this.ws?.close(4003, "org mismatch");
+        } catch {}
+        return;
+      }
+      this.send({ type: "workspaces-changed", workspaces: [] });
+      this.send({ type: "ready" });
+      this.startPing();
+      this.readyResolve?.();
+      return;
+    }
+    if (type === "open") {
+      const streamId = Number(frame.streamId);
+      if (!Number.isInteger(streamId))
+        return;
+      if (this.streams.size >= MAX_CONCURRENT_STREAMS) {
+        this.respond(streamId, 200, fail("MachineServer.Refused", `并发流超过 ${MAX_CONCURRENT_STREAMS} 上限`));
+        return;
+      }
+      const stream = {
+        streamId,
+        kind: String(frame.kind ?? "invoke"),
+        method: String(frame.method ?? "POST"),
+        path: String(frame.path ?? ""),
+        headers: frame.headers && typeof frame.headers === "object" ? frame.headers : {},
+        chunks: [],
+        bytes: 0,
+        timer: null
+      };
+      stream.timer = setTimeout(() => {
+        const current = this.streams.get(streamId);
+        if (current === stream) {
+          this.dropStream(stream, "MachineServer.Timeout", "60s 内没有收到完整请求体");
+        }
+      }, STREAM_IDLE_TIMEOUT_MS);
+      stream.timer.unref?.();
+      this.streams.set(streamId, stream);
+      return;
+    }
+    if (type === "close") {
+      const streamId = Number(frame.streamId);
+      const stream = this.streams.get(streamId);
+      if (stream)
+        this.runStream(stream);
+    }
+  }
+  releaseStream(stream) {
+    if (stream.timer) {
+      clearTimeout(stream.timer);
+      stream.timer = null;
+    }
+    this.streams.delete(stream.streamId);
+  }
+  dropStream(stream, code, message) {
+    this.releaseStream(stream);
+    this.respond(stream.streamId, 200, fail(code, message));
+  }
+  runStream(stream) {
+    this.releaseStream(stream);
+    this.handleStream(stream).catch((error) => {
+      this.respond(stream.streamId, 200, {
+        status: "failed",
+        error: { code: "MachineServer.Internal", message: errorText(error) }
+      });
+    });
+  }
+  async handleStream(stream) {
+    const body = stream.chunks.length > 0 ? Buffer.concat(stream.chunks, stream.bytes) : Buffer.alloc(0);
+    let payload = null;
+    try {
+      payload = body.length > 0 ? JSON.parse(body.toString("utf8")) : null;
+    } catch {}
+    const record = payload && typeof payload === "object" ? payload : {};
+    let result;
+    if (stream.path.startsWith("/v1/git/capture")) {
+      result = ok({ repos: [] });
+    } else if (stream.path.startsWith("/v1/invocations")) {
+      const handler = String(record.handler ?? "");
+      const params = record.params && typeof record.params === "object" ? record.params : {};
+      const root = resolveMachineRoot(stream.headers, this.worktreeBase, this.roots);
+      result = await machineResult(handler, params, {
+        base: this.worktreeBase,
+        root,
+        capability: this.capability,
+        ...this.audit ? { audit: this.audit } : {}
+      });
+      if (handler === "worktree_ensure" && result.status === "succeeded") {
+        const created = result.result?.root;
+        const jamId = jamIdOf(stream.headers);
+        if (jamId && typeof created === "string" && created)
+          this.roots.set(jamId, created);
+      }
+    } else {
+      result = fail("MachineServer.Unavailable", `未实现的路径 ${stream.path}`);
+    }
+    this.respond(stream.streamId, 200, result);
+  }
+  respond(streamId, status, payload) {
+    const body = Buffer.from(JSON.stringify(payload));
+    this.send({
+      type: "response",
+      streamId,
+      status,
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(body.length)
+      }
+    });
+    this.sendBinary(encodeDataFrame(streamId, body));
+    this.send({ type: "close", streamId });
+  }
+}
+function tunnelError(error, prefix) {
+  const message = `${prefix}：${error instanceof Error ? error.message : String(error)}`;
+  const failure = new Error(message, { cause: error });
+  failure.code = /40[13]|unauthor|forbidden/iu.test(message) ? "device_token_rejected" : "device_connect_failed";
+  return failure;
+}
+function tokenRejected(error) {
+  return error?.code === "device_token_rejected";
+}
+function probeSignal(signal) {
+  if (typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function")
+    return signal;
+  const timeout = AbortSignal.timeout(5000);
+  return signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+export class HeadlessDeviceRuntime {
+  app;
+  store;
+  clock;
+  logger;
+  deviceName;
+  capability;
+  WebSocketImpl;
+  hardware;
+  devices = new Map;
+  inflight = new Map;
+  suspendedUntil = new Map;
+  suspendedLogged = new Set;
+  constructor(options) {
+    this.app = options.app;
+    this.store = options.store;
+    this.clock = options.clock;
+    this.logger = options.logger;
+    this.WebSocketImpl = options.WebSocketImpl;
+    this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
+    this.deviceName = options.deviceName?.trim() || defaultDeviceName();
+    this.capability = machineCapabilityOf(options.env ?? process.env, (message) => {
+      this.logger?.warn(message);
+    });
+    if (shouldWarnFull(this.capability)) {
+      this.logger?.warn("MAGPIE_CAPY_MACHINE_TOOLS=full：设备会执行远端下发的任意 shell 命令");
+    }
+  }
+  now() {
+    return this.clock?.now?.() ?? Date.now();
+  }
+  isSuspended(key) {
+    const until = this.suspendedUntil.get(key);
+    if (!until)
+      return false;
+    if (this.now() < until)
+      return true;
+    this.suspendedUntil.delete(key);
+    return false;
+  }
+  noteSuspended(session) {
+    const key = accountKey(session);
+    this.suspendedUntil.set(key, this.now() + SUSPENDED_BACKOFF_MS);
+    const existing = this.devices.get(key);
+    if (existing) {
+      existing.close();
+      this.devices.delete(key);
+    }
+    if (!this.suspendedLogged.has(key)) {
+      this.suspendedLogged.add(key);
+      this.logger?.warn("capy account suspended; backing off", { retryAfterMs: SUSPENDED_BACKOFF_MS });
+    }
+  }
+  async probeAccount(session, jwt, signal) {
+    if (typeof this.app.accountStatus !== "function" || signal?.aborted)
+      return null;
+    try {
+      return await this.app.accountStatus(jwt, probeSignal(signal), session.clientId);
+    } catch (error) {
+      this.logger?.warn("capy account status probe failed", { message: errorText(error) });
+      return null;
+    }
+  }
+  async ensure(session, signal) {
+    const key = accountKey(session);
+    const hit = this.inflight.get(key);
+    if (hit)
+      return await hit;
+    const task = this.ensureOne(session, signal);
+    this.inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.inflight.delete(key);
+    }
+  }
+  peek(session) {
+    const hit = this.devices.get(accountKey(session));
+    if (hit)
+      return hit.info;
+    return { id: "", name: this.deviceName, connected: false };
+  }
+  close() {
+    for (const device of this.devices.values())
+      device.close();
+    this.devices.clear();
+    this.suspendedUntil.clear();
+    this.suspendedLogged.clear();
+  }
+  async ensureOne(session, signal) {
+    const key = accountKey(session);
+    if (this.isSuspended(key))
+      throw accountSuspendedError();
+    const existing = this.devices.get(key);
+    if (existing) {
+      try {
+        await existing.ensure();
+        return this.infoOf(existing);
+      } catch (error) {
+        existing.close();
+        this.devices.delete(key);
+        if (isAccountSuspended(error)) {
+          this.noteSuspended(session);
+          throw error;
+        }
+      }
+    }
+    const jwt = await this.app.sessionJwt(session.clerk, signal);
+    let credential = await this.store.load(key);
+    if (!credential || credential.orgId !== session.orgId) {
+      const oldDeviceId = credential?.deviceId;
+      try {
+        credential = await this.pair(session, jwt, signal, credential?.installId);
+      } catch (error) {
+        if (isAccountSuspended(error))
+          this.noteSuspended(session);
+        throw error;
+      }
+      this.noteReplacedDevice(oldDeviceId, credential.deviceId);
+    } else {
+      let changed = false;
+      if (!credential.installId) {
+        credential = { ...credential, installId: newInstallId() };
+        changed = true;
+      }
+      if (credential.name !== this.deviceName) {
+        try {
+          await this.app.renameDevice(jwt, session.orgId, credential.deviceId, this.deviceName, signal, session.clientId);
+          credential = { ...credential, name: this.deviceName };
+          changed = true;
+        } catch (error) {
+          this.logger?.warn("capy device rename failed", {
+            deviceId: credential.deviceId,
+            message: errorText(error)
+          });
+        }
+      }
+      if (changed)
+        await this.store.save(key, credential);
+    }
+    const probeSuspended = async () => {
+      const status = await this.probeAccount(session, jwt, signal);
+      if (status?.suspended) {
+        this.noteSuspended(session);
+        throw accountSuspendedError();
+      }
+    };
+    let device;
+    try {
+      device = await this.connect(credential, signal, probeSuspended);
+    } catch (error) {
+      if (isAccountSuspended(error)) {
+        this.noteSuspended(session);
+        throw error;
+      }
+      if (!tokenRejected(error))
+        throw error;
+      const oldDeviceId = credential.deviceId;
+      try {
+        credential = await this.pair(session, jwt, signal, credential.installId);
+      } catch (pairError) {
+        if (isAccountSuspended(pairError))
+          this.noteSuspended(session);
+        throw pairError;
+      }
+      this.noteReplacedDevice(oldDeviceId, credential.deviceId);
+      device = await this.connect(credential, signal, probeSuspended);
+    }
+    const connected = await this.waitConnected(jwt, session.orgId, credential.deviceId, signal, session.clientId);
+    if (!connected) {
+      device.close();
+      throw new CapyError("upstream_unavailable", "无头设备已连上隧道，但服务端没有标记 connected");
+    }
+    this.suspendedUntil.delete(key);
+    this.suspendedLogged.delete(key);
+    this.devices.set(key, device);
+    return { id: credential.deviceId, name: credential.name, connected: true };
+  }
+  noteReplacedDevice(oldDeviceId, newDeviceId) {
+    if (!oldDeviceId || oldDeviceId === newDeviceId)
+      return;
+    this.logger?.warn("capy device replaced; delete the old device manually", { oldDeviceId, deviceId: newDeviceId });
+  }
+  infoOf(device) {
+    return device.info;
+  }
+  async connect(credential, signal, probeSuspended) {
+    let lastError = null;
+    let probed = false;
+    for (let attempt = 1;attempt <= 3; attempt += 1) {
+      const device = new HeadlessDevice({
+        credential,
+        capability: this.capability,
+        ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
+        ...this.hardware ? { hardware: this.hardware } : {},
+        ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
+      });
+      try {
+        await device.ensure();
+        return device;
+      } catch (error) {
+        lastError = error;
+        this.logger?.warn("capy device connect failed", {
+          attempt,
+          code: String(error?.code ?? ""),
+          message: errorText(error)
+        });
+        device.close();
+        if (isAccountSuspended(error))
+          break;
+        if (!probed && typeof probeSuspended === "function") {
+          probed = true;
+          await probeSuspended();
+        }
+        if (tokenRejected(error) || attempt === 3)
+          break;
+        await this.clock.sleep(800 * attempt, signal);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new CapyError("upstream_unavailable", `无头设备连接失败：${String(lastError)}`);
+  }
+  async pair(session, jwt, signal, existingInstallId = "") {
+    const start = await this.app.startDeviceCode(jwt, {
+      hostname: this.deviceName,
+      os: deviceOs(),
+      arch: deviceArch()
+    }, signal, session.clientId);
+    try {
+      await this.app.approveDeviceCode(jwt, session.orgId, start.userCode, this.deviceName, signal, session.clientId);
+    } catch (error) {
+      if (isAccountSuspended(error))
+        throw error;
+      const hint = start.verificationUrl ? `；可在浏览器打开 ${start.verificationUrl} 手动批准` : "";
+      throw new CapyError("device_pair_failed", `Capy 设备码自动批准失败：${errorText(error)}${hint}`);
+    }
+    for (let i = 0;i < 10; i += 1) {
+      let poll;
+      try {
+        poll = await this.app.pollDeviceCode(jwt, start.deviceCode, signal, session.clientId);
+      } catch (error) {
+        if (error?.status === 401 || isAccountSuspended(error))
+          throw error;
+        await this.clock.sleep(start.pollIntervalSeconds * 1000, signal);
+        continue;
+      }
+      if (poll.status === "approved") {
+        if (poll.enrolled.orgId && poll.enrolled.orgId !== session.orgId) {
+          throw new CapyError("device_pair_failed", `Capy 设备码配对到了另一个组织（${poll.enrolled.orgId}），与当前登录组织（${session.orgId}）不一致`);
+        }
+        const credential = {
+          orgId: poll.enrolled.orgId || session.orgId,
+          deviceId: poll.enrolled.deviceId,
+          name: this.deviceName,
+          token: poll.enrolled.token,
+          installId: existingInstallId || newInstallId()
+        };
+        await this.store.save(accountKey(session), credential);
+        return credential;
+      }
+      if (poll.status === "denied" || poll.status === "expired") {
+        throw new CapyError("device_pair_failed", `Capy 设备码配对${poll.status === "denied" ? "被拒绝" : "已过期"}`);
+      }
+      await this.clock.sleep(start.pollIntervalSeconds * 1000, signal);
+    }
+    throw new CapyError("upstream_timeout", "等待 Capy 设备码批准超时");
+  }
+  async waitConnected(jwt, orgId, deviceId, signal, clientId = "") {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const devices = await this.app.listDevices(jwt, orgId, signal, clientId).catch(() => []);
+      const hit = devices.find((device) => device.id === deviceId);
+      if (hit?.connected)
+        return true;
+      await this.clock.sleep(CONNECT_POLL_MS, signal);
+    }
+    return false;
+  }
+}
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
