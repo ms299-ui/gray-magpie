@@ -139,31 +139,36 @@ test("RealtimeClient：provider-error 映射为 CapyError，run-end failed 产�
 })
 
 test("RealtimeClient：turn-end settled 在 settleMs 后结束；连接提前关闭会退避", async () => {
-  FakeWebSocket.instances = []
-  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
-  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
-  const first = iterator.next()
-  const ws = FakeWebSocket.instances[0]
-  ws.open()
-  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "ok" } }))
-  ws.message(delta("jam_1", { type: "turn-end", outcome: "settled" }))
-  assert.deepEqual(await first, { value: { type: "delta", text: "ok" }, done: false })
-  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
-  assert.equal((await iterator.next()).done, true)
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    FakeWebSocket.instances = []
+    const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+    const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+    const first = iterator.next()
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "ok" } }))
+    ws.message(delta("jam_1", { type: "turn-end", outcome: "settled" }))
+    assert.deepEqual(await first, { value: { type: "delta", text: "ok" }, done: false })
+    assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+    assert.equal((await iterator.next()).done, true)
 
-  FakeWebSocket.instances = []
-  const closing = client.stream({ token: "jwt", jamId: "jam_3" })
-  const pending = closing.next()
-  const ws2 = FakeWebSocket.instances[0]
-  ws2.open()
-  ws2.close(1006, "")
-  await assert.rejects(() => pending, (error) => error instanceof RealtimeUnavailableError)
-  const count = FakeWebSocket.instances.length
-  await assert.rejects(
-    () => client.stream({ token: "jwt", jamId: "jam_4" }).next(),
-    (error) => error instanceof RealtimeUnavailableError,
-  )
-  assert.equal(FakeWebSocket.instances.length, count)
+    FakeWebSocket.instances = []
+    const closing = client.stream({ token: "jwt", jamId: "jam_3" })
+    const pending = closing.next()
+    const ws2 = FakeWebSocket.instances[0]
+    ws2.open()
+    ws2.close(1006, "")
+    await assert.rejects(() => pending, (error) => error instanceof RealtimeUnavailableError)
+    const count = FakeWebSocket.instances.length
+    await assert.rejects(
+      () => client.stream({ token: "jwt", jamId: "jam_4" }).next(),
+      (error) => error instanceof RealtimeUnavailableError,
+    )
+    assert.equal(FakeWebSocket.instances.length, count)
+  } finally {
+    clearTimeout(keepAlive)
+  }
 })
 
 test("RealtimeClient：abort 信号以 AbortError 结束", async () => {

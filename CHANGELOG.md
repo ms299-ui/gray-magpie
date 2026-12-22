@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.3 — 2026-12-22
+
+**发布自动化与 CI 修复**
+
+- `release.yml` 改用 npm Trusted Publishing（OIDC，`id-token: write`）并升级到 Node 24，推 `v*` tag 后自动创建 GitHub Release 并发布 npm，不再依赖长期 `NPM_TOKEN`。
+- 修复 realtime 测试在 Node 22 CI 下因 `settleTimer` 被 `unref` 导致事件循环提前退出、测试被取消的问题；本地与 CI 均稳定通过。
+
 ## 0.1.2 — 2026-12-22
 
 **性能优化**

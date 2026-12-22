@@ -166,24 +166,31 @@ node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动
 ⚠ npm 名与 `package.json.name` 不同时，一律走 `npm run publish:npm`；裸 `npm publish` 会被 registry 拒（或发错名）。
 `publish:npm` 失败时脚本会还原 `package.json.name`，并提示「版本已存在就 bump」。
 
-#### NPM_TOKEN：CI 发布不能假绿
+#### npm Trusted Publishing：CI 发布不能假绿
 
-`release.yml` 的 npm 步骤用 `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`。没配 secret 时
-**0.3.0 起会显式失败**（之前是 `exit 0` 跳过，日志绿但 npm 上什么都没发 —— 假绿）：
+`release.yml` 的 npm 步骤使用 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
+（GitHub Actions OIDC，`id-token: write`），不再依赖长期 `NPM_TOKEN`。npm 步骤在
+Node 24（npm ≥ 11.5.1）下运行；未绑定 trusted publisher 时 `npm publish` 会失败，
+不会 `exit 0` 假绿。
 
-```
-::error title=NPM_TOKEN 未配置::在仓库 Settings → Secrets and variables → Actions 加 NPM_TOKEN
-```
+配置步骤（一次性）：
 
-配置步骤：
+1. 登录 [npmjs.com](https://www.npmjs.com/) → 包 `magpie-capy-desktop` → **Settings → Trusted Publisher**
+   → 选择 **GitHub Actions**，Repository 填 `wengchengjian/magpie-capy-desktop`，
+   Workflow 填 `release.yml`，Environment 留空，勾选允许 publish。
+   也可以在本机用 npm CLI 配置（需要 npm ≥ 11.5.1 与 2FA）：
 
-1. 登录 [npmjs.com](https://www.npmjs.com/) → 头像 → **Access Tokens** → Generate New Token
-   （选 **Automation** 或 Classic 的 publish 权限；只给这个仓库用，别复用个人 token）。
-2. GitHub 仓库 → **Settings → Secrets and variables → Actions → New repository secret**
-   → Name 填 `NPM_TOKEN`，Value 粘 token。
-3. 推 tag / 手动跑 `release.yml`，npm 步骤必须真的看到 `+ <包名>@<版本>`。
+   ```bash
+   npm trust github magpie-capy-desktop \
+     --file release.yml \
+     --repo wengchengjian/magpie-capy-desktop \
+     --allow-publish \
+     --registry=https://registry.npmjs.org
+   ```
 
-没有 `NPM_TOKEN` 时：git 源与 GitHub Release 仍可走，但 **npm 步骤失败**，不要把它当成功。
+2. 推 `v*` tag / 手动跑 `release.yml`，npm 步骤必须真的看到 `+ <包名>@<版本>`。
+
+没有绑定 trusted publisher 时：git 源与 GitHub Release 仍可走，但 **npm 步骤失败**，不要把它当成功。
 
 **已经手工发过之后重跑 workflow 是安全的**：npm 步骤先查 `npm view <pkg>@<version> version`；
 已存在就 `already published, skipping` + `exit 0`（保持绿），不会再因 E409 变红。
@@ -217,9 +224,9 @@ node scripts/release.mjs --yes --npm  # 真做；有 publish:npm 脚本会自动
 git tag v0.1.8 && git push origin v0.1.8
 ```
 
-⚠ workflow **不会替你合并 PR 或推默认分支**。配置了 `NPM_TOKEN` 时它会在 Release 成功后发 npm；
-没配置则明确跳过 npm，git 源与 Release 不受影响。需要免长期 token 时，可按
-[npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/) 绑定这个 `release.yml` 与 OIDC。
+⚠ workflow **不会替你合并 PR 或推默认分支**。绑定 npm Trusted Publishing 后它会在 Release 成功后
+自动发 npm；未绑定时 npm 步骤失败，git 源与 Release 不受影响。配置方式见
+[npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/) 或上面的 `npm trust github` 命令。
 
 ⚠⚠ **别用「删 tag 再重推」来刷新正文。** 删 tag 并不会删掉 Release —— GitHub 把它
 **转成草稿（`draft: true`）**。草稿在网页和匿名 API 上都看不见（`releases/tags/<tag>` 直接

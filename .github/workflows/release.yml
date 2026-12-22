@@ -3,6 +3,8 @@ name: release
 # 只允许发布「已经合进默认分支」的提交。
 # 推 v* tag 后先核对版本、祖先关系、合规、测试与打包清单，再建 Release / 发 npm。
 # CHANGELOG 是 Release 正文的唯一来源。
+# npm 步骤使用 npm Trusted Publishing（OIDC，id-token: write），无需长期 NPM_TOKEN；
+# 需要在 npmjs 包设置里绑定本仓库的 release.yml（npm trust github ...）。
 
 on:
   push:
@@ -30,7 +32,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
@@ -131,19 +133,12 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error title=NPM_TOKEN 未配置::在仓库 Settings → Secrets and variables → Actions 加 NPM_TOKEN；没有它 npm 步骤不能假装成功"
-            echo "✗ 缺少 NPM_TOKEN：npm 发布门禁失败（不是跳过）" >&2
-            exit 1
-          fi
           VERSION=$(node -p "require('./package.json').version")
           NPM_NAME=$(node scripts/npm-name.mjs)
           # 本地 release.mjs --npm 可能已经发过同一版；tag 推上来后 CI 再发会 E409。
