@@ -36,7 +36,7 @@ import {
   cookieCredentialOf,
   resolveCookieCredential,
 } from "../src/capy/adapters/capy/cookie-login.mjs"
-import { authRecordOf, sessionOfAuth } from "../src/capy/adapters/host/magpie-auth.mjs"
+import { authRecordOf, authRefreshOf, sessionOfAuth } from "../src/capy/adapters/host/magpie-auth.mjs"
 import { LoginUseCase } from "../src/capy/application/login.mjs"
 import {
   ACCOUNT_SUSPENDED_TAG,
@@ -297,7 +297,7 @@ test("CapyAppClient.getJam 支持 JSON frames、missing 与 error 帧", async ()
 })
 
 test("ClerkClient.discoverSessionId 与 sessionJwt 对齐桌面端原生 Clerk：Bearer、_is_native、6.43.1", async () => {
-  const jwt = fakeJwt({ azp: CAPY_ORIGIN })
+  const jwt = fakeJwt({ azp: CAPY_APP_ORIGIN })
   const fetchImpl = fakeFetch(async (url) => {
     if (url.includes("/v1/client?")) {
       return jsonResponse({ response: { sessions: [{ id: "sess_active", status: "active" }] } })
@@ -337,6 +337,19 @@ test("ClerkClient.discoverSessionId 与 sessionJwt 对齐桌面端原生 Clerk�
   assert.equal(second.init.headers["sec-fetch-site"], "cross-site")
   assert.equal(second.init.headers["user-agent"], UA)
   assert.equal(second.init.body, "")
+})
+
+test("ClerkClient 接受桌面端 capy://app 与网页 https://capy.ai 的 azp", async () => {
+  for (const azp of [CAPY_APP_ORIGIN, CAPY_ORIGIN]) {
+    const jwt = fakeJwt({ azp })
+    const clerk = new ClerkClient(fakeFetch(async () => jsonResponse({ jwt })))
+    assert.equal(await clerk.sessionJwt({ clientJwt: "client-jwt", sessionId: "sess" }), jwt)
+  }
+  const wrong = new ClerkClient(fakeFetch(async () => jsonResponse({ jwt: fakeJwt({ azp: "https://evil.example" }) })))
+  await assert.rejects(
+    () => wrong.sessionJwt({ clientJwt: "client-jwt", sessionId: "sess" }),
+    (error) => error instanceof CapyError && error.kind === "session_expired" && error.detail === "azp=https://evil.example",
+  )
 })
 
 test("ClerkClient 401 映射 session_expired，429 映射 rate_limited 并保留 retry-after", async () => {
@@ -437,6 +450,10 @@ test("magpie-auth：sessionOfAuth / authRecordOf 往返保留 32-hex clientId，
   assert.equal(record.access, "capy_test")
   assert.equal(record.uid, "user_1")
   assert.equal(record.metadata.clientId, clientId)
+  const refreshRecord = authRefreshOf(session)
+  assert.equal("type" in refreshRecord, false, "refresh 返回合并补丁，不能覆盖宿主保存的 auth.type")
+  assert.equal(refreshRecord.access, "capy_test")
+  assert.equal(refreshRecord.metadata.clientId, clientId)
   const parsed = sessionOfAuth(record)
   assert.equal(parsed.clientId, clientId)
   assert.equal(parsed.orgId, "org_1")

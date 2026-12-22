@@ -32,7 +32,7 @@ import { createProxyFetch, describeProxy, resolveProxyUrl } from "./src/capy/ada
 import { SystemClock } from "./src/capy/adapters/platform/system-clock.mjs"
 import { estimateTokens, estimateTokensOfMessages } from "./src/capy/adapters/platform/token-estimate.mjs"
 import { SystemIds } from "./src/capy/adapters/platform/ulid.mjs"
-import { authRecordOf, sessionOfAuth } from "./src/capy/adapters/host/magpie-auth.mjs"
+import { authRecordOf, authRefreshOf, sessionOfAuth } from "./src/capy/adapters/host/magpie-auth.mjs"
 import { redact } from "./src/capy/observability/redact.mjs"
 import { collectAttachments } from "./src/capy/application/attachments.mjs"
 import { DeviceUseCase } from "./src/capy/application/device.mjs"
@@ -404,13 +404,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
             if (clerkValid) {
               try {
                 await publicApi.listModels(session.accessToken)
-                return authRecordOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
+                return authRefreshOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
               } catch (error) {
                 if (!isAuthError(error)) return undefined
               }
             }
             try {
-              return await complete({
+              const record = await complete({
                 clientJwt: session.clerk.clientJwt,
                 sessionId: session.clerk.sessionId,
                 userId: session.uid,
@@ -418,6 +418,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 clientId: session.clientId,
                 source: "refresh",
               })
+              delete record.type
+              return record
             } catch {
               throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
             }

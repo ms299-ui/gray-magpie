@@ -87,6 +87,8 @@ export class ChatUseCase {
               continue;
             }
             if (event.type === "done") {
+              if (!emitted)
+                break;
               completedNormally = true;
               yield event;
               return;

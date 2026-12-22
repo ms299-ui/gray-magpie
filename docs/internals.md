@@ -50,7 +50,7 @@
 - **telemetry**：桌面端每 60 秒向 `/app/orgs/{orgId}/telemetry/metrics` 与 `/spans` 上报；本插件不上报。若服务端把「有桌面头但从不 telemetry」当信号，这是最大残余差异。
 - **acquisition**：桌面端在 `/me/acquisition` 带 `x-capy-acquisition-release: <version>`；本插件不调用该端点。
 - **`createJam` / `interrupt`**：抓包窗口内没有出现新建线程或中断请求；按主 App 头推断，未实测。
-- **realtime 真实连接**：协议按桌面端渲染层/store worker 逆向实现，尚未用真实账号验证 `subscribed`、`run-end`/`turn-end` 顺序、auth 失败关闭码与 `provider-error` 字段形状。
+- **realtime 真实连接**：已用真实账号验证连接、`subscribed` 与 `run-end`；订阅晚于运行结束时可能收不到 `text-delta`，已通过回退公共 SSE 兜底。`turn-end` 顺序、auth 失败关闭码与 `provider-error` 字段形状仍需更多样本。
 
 ### 2.2 残余信号影响评估
 
@@ -59,7 +59,7 @@
 | 残余信号 | 桌面端是否必发 | 服务端可见性 | 对反代的影响 | 建议 |
 |---|---|---|---|---|
 | telemetry `/telemetry/metrics`、`/spans` | 是，`$S.active()` 在桌面端为真时每 60 秒上报 | 高：同一 JWT、同一 org、固定节奏 | **中低**：可作为「桌面头齐全但从不遥测」的辅助指纹；但遥测本身是客户端可关闭/可失败的观测数据，单独据此封号证据不足 | 若追求高一致性可发最小合法遥测；涉及伪造遥测与隐私，需单独决定；否则接受 |
-| realtime WebSocket | 有 active viewer 时建立并订阅 | 中：独立域名与连接 | **已消除**：已实现 realtime 优先，未产出文本前失败回退公共 SSE；连接失败退避 60 秒 | 保持；真实账号联调确认事件形状 |
+| realtime WebSocket | 有 active viewer 时建立并订阅 | 中：独立域名与连接 | **已消除**：已实现 realtime 优先，未产出文本前失败或空结束回退公共 SSE；连接失败退避 60 秒 | 保持；真实账号已验证连接与 `subscribed` |
 | acquisition `/me/acquisition` | 仅新账号 48 小时内、且 GPC 未拒绝时 | 低：只影响新账号 | **低**：老账号桌面端也不一定调用 | 不实现 |
 | `getJam` 用 `GET /jams/:jamId` 主 App 头 | 桌面端 shape 拉取走 `POST /jams/by-id` store worker | 中：端点与头集合可见 | **已消除**：已改为 `POST /jams/by-id` + `storeHeaders` + NDJSON 解析 | 保持 |
 | 设备隧道 `hardware` 缺 `vendor`/`model`/`modelIdentifier`/`formFactor` | 桌面端 PowerShell 探测后发送；schema 全部可选 | 中：hello 可见 | **已消除**：Windows 下 PowerShell/CIM 探测并映射桌面端字段；探测失败回退 Node 基础字段 | 保持 |
@@ -159,7 +159,7 @@
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
-- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 60 秒。
+- 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 60 秒。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
 
 ## 5. 登录与凭据
@@ -178,7 +178,7 @@
 
 ### 刷新
 
-`refresh` 先验证 Clerk 会话（`POST /v1/client/sessions/{id}/tokens?_is_native=1&__clerk_api_version=2026-08-20&_clerk_js_version=6.43.1`，`origin: capy://app`，`authorization: Bearer <clientJwt>`，`content-type: application/x-www-form-urlencoded`，`priority: u=4, i`，校验 JWT `azp === "https://capy.ai"`），再验证 API key（`GET /api/v1/models`）。Clerk 响应带 `authorization: Bearer <rotated>` 时更新内存中的 `clientJwt`（桌面端原生 Clerk 客户端同样读取 `rotatedJwt`）。Clerk 失效或 API key 401 时用存储的 `clientJwt`/`sessionId`/`orgId` 重新 mint API key；Clerk 暂时不可用（429/5xx）返回 `undefined` 等下次刷新。同账号并发刷新用 `refreshLock` 单飞。
+`refresh` 先验证 Clerk 会话（`POST /v1/client/sessions/{id}/tokens?_is_native=1&__clerk_api_version=2026-08-20&_clerk_js_version=6.43.1`，`origin: capy://app`，`authorization: Bearer <clientJwt>`，`content-type: application/x-www-form-urlencoded`，`priority: u=4, i`，校验 JWT `azp` 为桌面端 `capy://app` 或网页 `https://capy.ai`），再验证 API key（`GET /api/v1/models`）。Clerk 响应带 `authorization: Bearer <rotated>` 时更新内存中的 `clientJwt`（桌面端原生 Clerk 客户端同样读取 `rotatedJwt`）。Clerk 失效或 API key 401 时用存储的 `clientJwt`/`sessionId`/`orgId` 重新 mint API key；Clerk 暂时不可用（429/5xx）返回 `undefined` 等下次刷新。`refresh` 返回合并补丁时不带 `type`，避免覆盖宿主保存的 `auth.type: "oauth"`。同账号并发刷新用 `refreshLock` 单飞。
 
 ## 6. 模型与额度
 

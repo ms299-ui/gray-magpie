@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.1 — 2026-12-22
+
+**真实账号联调修复**
+
+- Clerk 会话换票的 `azp` 同时接受桌面端 `capy://app` 与网页 `https://capy.ai`，修复本机导入登录被误判为会话失效。
+- `refresh` 返回合并补丁时不再带 `type: "success"`，避免覆盖宿主保存的 `auth.type: "oauth"` 导致 `loader` / `provider.models` 失效。
+- realtime 未产出任何文本就结束时回退公共 API SSE，避免订阅晚于运行时返回空内容。
+- 真实联调验证：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过。
+
 ## 0.1.0 — 2026-12-22
 
 **初始版本：Capy Desktop 助手（provider id `capy`）**

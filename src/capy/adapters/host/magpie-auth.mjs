@@ -104,3 +104,9 @@ export function authRecordOf(session, options = {}) {
     }
   };
 }
+
+export function authRefreshOf(session, options = {}) {
+  const record = authRecordOf(session, options);
+  delete record.type;
+  return record;
+}

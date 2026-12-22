@@ -545,6 +545,56 @@ test("ChatUseCase：realtime 连接失败且未产出文本时回退公共 SSE",
   ])
 })
 
+test("ChatUseCase：realtime 未产出文本就 done 时回退公共 SSE", async () => {
+  const calls = { public: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = {
+    async* streamThread() {
+      calls.public += 1
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "补回" }) }
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    },
+  }
+  const realtime = {
+    async* stream() {
+      yield { type: "done" }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.public, 1)
+  assert.equal(calls.interrupt, 0)
+  assert.deepEqual(events, [
+    { type: "delta", text: "补回" },
+    { type: "final", text: "补回" },
+    { type: "done" },
+  ])
+})
+
 test("ChatUseCase：realtime 产出文本后断开不回退，直接报错并中断", async () => {
   const calls = { public: 0, interrupt: 0 }
   const session = {

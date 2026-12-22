@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.1.0` |
+| 当前版本 | `0.1.1` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、图片/PDF 附件 |
@@ -17,19 +17,19 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.1.0
+版本        0.1.1
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 协议实现） |
-| `tests/` | 37 个 / 471 条（`node --test` 全过） |
+| `tests/` | 37 个 / 473 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.1.0）：
+已验证（0.1.1）：
 
-- `node --test`：471 通过 / 0 失败（37 个测试文件）；
+- `node --test`：473 通过 / 0 失败（37 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
@@ -37,12 +37,13 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：157 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- `npm view magpie-capy-desktop@0.1.0 version`：`0.1.0`（已发布到 npmjs）。
+- `npm view magpie-capy-desktop@0.1.1 version`：`0.1.1`（已发布到 npmjs）；
+- 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过。
 
 ## 三、下一步
 
-- 真实联调（本机登录 → models → 对话）需单独确认后再做；
-- 如需 GitHub Release / tag，按 `UPDATING.md` 走分支 / PR / tag / Release 流程。
+- 如需 GitHub Release / tag，按 `UPDATING.md` 走分支 / PR / tag / Release 流程；
+- 继续观察 realtime `turn-end`/`provider-error` 与附件上传的真实样本。
 
 ## 四、硬约束
 

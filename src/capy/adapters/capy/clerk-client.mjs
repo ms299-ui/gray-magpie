@@ -64,9 +64,10 @@ export class ClerkClient {
     if (!jwt)
       throw new CapyError("upstream_error", "Capy 会话换票没有返回 JWT");
     const payload = decodeJwtPayload(jwt);
-    if (payload?.azp !== CAPY_ORIGIN) {
+    const azp = typeof payload?.azp === "string" ? payload.azp : "";
+    if (azp !== CAPY_APP_ORIGIN && azp !== CAPY_ORIGIN) {
       throw new CapyError("session_expired", "Capy 会话换票没有拿到 azp，请重新登录", {
-        detail: `azp=${String(payload?.azp ?? "missing")}`
+        detail: `azp=${azp || "missing"}`
       });
     }
     return jwt;
