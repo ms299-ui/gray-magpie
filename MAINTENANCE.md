@@ -36,13 +36,13 @@
 - `node scripts/check-docs.mjs`：4 通过 / 0 失败；
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
-- `npm pack --dry-run`：157 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内。
+- `npm pack --dry-run`：157 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
+- `npm view magpie-capy-desktop@0.1.0 version`：`0.1.0`（已发布到 npmjs）。
 
 ## 三、下一步
 
-- 跑完整检查与测试，修复失败项；
 - 真实联调（本机登录 → models → 对话）需单独确认后再做；
-- 发布前替换 `package.json` 的占位仓库地址，按 `UPDATING.md` 走分支 / PR / tag / Release / npm。
+- 如需 GitHub Release / tag，按 `UPDATING.md` 走分支 / PR / tag / Release 流程。
 
 ## 四、硬约束
 
