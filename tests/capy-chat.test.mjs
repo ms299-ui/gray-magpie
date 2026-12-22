@@ -364,6 +364,87 @@ test("ChatUseCase：createJam 带 clientKey=requestId 与 clientId，SSE 归一�
   ])
 })
 
+test("ChatUseCase：createJam 返回 ask 时跳过 getJam，直接进入流", async () => {
+  const calls = { get: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" }, ask: null } },
+    async getJam() { calls.get += 1; throw new Error("should not reach getJam") },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = {
+    async* streamThread() {
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "OK" }) }
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.get, 0)
+  assert.equal(calls.interrupt, 0)
+  assert.deepEqual(events, [
+    { type: "delta", text: "OK" },
+    { type: "final", text: "OK" },
+    { type: "done" },
+  ])
+})
+
+test("ChatUseCase：createJam 返回 ask credits 时直接报额度不足，不调用 getJam", async () => {
+  const calls = { get: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() {
+      return { id: "jam_1", primaryMachine: { kind: "device" }, ask: { kind: "credits", text: "no credits" } }
+    },
+    async getJam() { calls.get += 1; throw new Error("should not reach getJam") },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = { async* streamThread() { yield { event: "run", data: JSON.stringify({ phase: "end" }) } } }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true })
+  await assert.rejects(async () => {
+    for await (const _event of chat.stream(session, {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+    }, { modelId: "m" })) {
+      // 不应产生事件
+    }
+  }, (error) => error instanceof CapyError && error.kind === "insufficient_quota")
+  assert.equal(calls.get, 0)
+  assert.equal(calls.interrupt, 0)
+})
+
 test("ChatUseCase：createJam 返回 AccountSuspended 时不走 promptVariant 回退，并通知设备退避", async () => {
   const calls = { create: 0, noteSuspended: 0 }
   const session = {

@@ -58,17 +58,22 @@ export class ChatUseCase {
       throw new CapyError("upstream_unavailable", "Capy 没有把线程放到无头设备（返回了云端机器）");
     }
     run.onThread?.(thread);
-    let detail;
-    try {
-      detail = await this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
-    } catch (error) {
-      if (isAccountSuspended(error))
-        this.options.device.noteSuspended?.(session);
-      throw error;
+    const createBlocked = askError(thread);
+    if (createBlocked)
+      throw createBlocked;
+    if (thread.ask === undefined) {
+      let detail;
+      try {
+        detail = await this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
+      } catch (error) {
+        if (isAccountSuspended(error))
+          this.options.device.noteSuspended?.(session);
+        throw error;
+      }
+      const blocked = askError(detail);
+      if (blocked)
+        throw blocked;
     }
-    const blocked = askError(detail);
-    if (blocked)
-      throw blocked;
     let completedNormally = false;
     try {
       const realtime = this.options.realtime;

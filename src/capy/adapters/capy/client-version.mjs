@@ -92,14 +92,14 @@ export function createDesktopVersionProbe(options = {}) {
         return cached.version;
       if (now() < negativeUntil)
         return fallbackVersion();
-      if (inFlight)
-        return inFlight;
-      inFlight = probe();
-      try {
-        return await inFlight;
-      } finally {
-        inFlight = null;
+      if (!inFlight) {
+        inFlight = probe()
+          .catch(() => fallbackVersion())
+          .finally(() => {
+            inFlight = null;
+          });
       }
+      return fallbackVersion();
     }
   };
 }

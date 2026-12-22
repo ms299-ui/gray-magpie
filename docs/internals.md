@@ -155,7 +155,7 @@
 - 端点：`wss://realtime-production.cloud.capy.ai/realtime`；握手头 `origin: capy://app` 与桌面端 UA。
 - 连接打开后依次发送 `{ "type": "auth", "token": "<session JWT>" }` 与 `{ "type": "subscribe", "scopes": ["jam:<jamId>"], "jamOnlyTables": ["ledger", "machine", "machine_backing", "mobile_session"] }`。
 - 消费 `subscribed`、`delta`（按 `jamId` 过滤）与 `error`：
-  - `delta.type === "llm-event"`：`event.type === "text-delta"` 产出文本；`provider-error` 映射为 `CapyError` 并结束。
+  - `delta.type === "llm-event"`：`event.type === "text-delta"` 产出文本；`tool-call` 的 `message_user` 且 `input.state === "final"` 时用 `input.text` 补齐最终回答（与已产出的 `text-delta` 去重）；`provider-error` 映射为 `CapyError` 并结束。
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
@@ -227,6 +227,7 @@
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
+| `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
 | `MAGPIE_CAPY_MACHINE_TOOLS` | `files`（默认）/ `full` / `off` |

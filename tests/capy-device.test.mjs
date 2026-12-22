@@ -301,6 +301,78 @@ test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、ins
   }
 })
 
+test("HeadlessDevice.ensure 支持 AbortSignal 取消连接", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const device = new HeadlessDevice({
+    credential: {
+      orgId: "org_1",
+      deviceId: "device_1",
+      name: "host",
+      token: "capyd_test_token",
+    },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    capability: "files",
+    hardware: hardwareInfo(),
+  })
+  try {
+    const controller = new AbortController()
+    const pending = device.ensure(3000, controller.signal)
+    const ws = FakeWebSocket.instances[0]
+    assert.ok(ws, "应该创建 WebSocket")
+    controller.abort()
+    await assert.rejects(() => pending, (error) => error?.code === "device_connect_aborted")
+    assert.equal(ws.readyState, 3)
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDeviceRuntime.close 会关闭正在连接的设备并结束 ensure", async () => {
+  FakeWebSocket.instances = []
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async listDevices() { return [] },
+    async renameDevice() {},
+  }
+  const store = {
+    async load() {
+      return {
+        orgId: "org_1",
+        deviceId: "device_1",
+        name: "host",
+        token: "capyd_test_token",
+        installId: "inst_01J00000000000000000000000",
+      }
+    },
+    async save() {},
+  }
+  const runtime = new HeadlessDeviceRuntime({
+    app,
+    store,
+    clock: { now: () => 1000, async sleep() {} },
+    deviceName: "host",
+    env: {},
+    WebSocketImpl: FakeWebSocket,
+    hardware: hardwareInfo(),
+  })
+  const session = {
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+  }
+  const pending = runtime.ensure(session)
+  await new Promise((resolve) => setImmediate(resolve))
+  const ws = FakeWebSocket.instances[0]
+  assert.ok(ws, "应该创建 WebSocket")
+  runtime.close()
+  await assert.rejects(() => pending, (error) => error?.code === "device_connect_aborted")
+  assert.equal(ws.readyState, 3)
+})
+
 test("HeadlessDevice 拒绝组织不匹配的 session-config", async () => {
   FakeWebSocket.instances = []
   const base = tempDir()

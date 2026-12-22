@@ -79,6 +79,38 @@ test("RealtimeClient：连接 realtime、auth + subscribe、text-delta 与 run-e
   assert.equal((await iterator.next()).done, true)
 })
 
+test("RealtimeClient：message_user final 补齐文本且不与 text-delta 重复", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", {
+    type: "llm-event",
+    event: { type: "tool-call", id: "c1", name: "message_user", input: { state: "final", text: "OK" } },
+  }))
+  ws.message(delta("jam_1", { type: "run-end", status: "idle" }))
+  assert.deepEqual(await first, { value: { type: "delta", text: "OK" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+
+  FakeWebSocket.instances = []
+  const dedup = client.stream({ token: "jwt", jamId: "jam_2" })
+  const dedupFirst = dedup.next()
+  const ws2 = FakeWebSocket.instances[0]
+  ws2.open()
+  ws2.message(delta("jam_2", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "OK" } }))
+  ws2.message(delta("jam_2", {
+    type: "llm-event",
+    event: { type: "tool-call", id: "c1", name: "message_user", input: { state: "final", text: "OK" } },
+  }))
+  ws2.message(delta("jam_2", { type: "run-end", status: "idle" }))
+  assert.deepEqual(await dedupFirst, { value: { type: "delta", text: "OK" }, done: false })
+  assert.deepEqual(await dedup.next(), { value: { type: "done" }, done: false })
+  assert.equal((await dedup.next()).done, true)
+})
+
 test("RealtimeClient：provider-error 映射为 CapyError，run-end failed 产出 failed", async () => {
   FakeWebSocket.instances = []
   const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })

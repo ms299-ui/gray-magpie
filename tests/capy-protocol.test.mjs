@@ -25,6 +25,7 @@ import {
   DESKTOP_ELECTRON_VERSION,
   FALLBACK_DESKTOP_VERSION,
   UA,
+  createDesktopVersionProbe,
   desktopSecChUa,
   desktopUserAgent,
   parseDesktopVersion,
@@ -85,6 +86,16 @@ test("桌面端 UA / 版本常量对齐 0.13.1", () => {
   assert.equal(desktopSecChUa(), '"Not:A-Brand";v="8", "Chromium";v="156"')
   assert.equal(parseDesktopVersion("<div>Version 0.13.1</div>"), "0.13.1")
   assert.equal(parseDesktopVersion("no version"), null)
+})
+
+test("桌面版本探测不阻塞首个请求，后台更新后续 UA", async () => {
+  let resolveFetch;
+  const fetchImpl = () => new Promise((resolve) => { resolveFetch = resolve; });
+  const probe = createDesktopVersionProbe({ fetchImpl, timeoutMs: 1000 });
+  assert.equal(await probe.currentVersion(), FALLBACK_DESKTOP_VERSION);
+  resolveFetch(new Response("<div>Version 0.14.0</div>", { status: 200 }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(await probe.currentVersion(), "0.14.0");
 })
 
 test("client features 始终是完整五项，不按广告模型裁剪", () => {

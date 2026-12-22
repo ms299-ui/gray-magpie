@@ -87,6 +87,11 @@ export class RealtimeClient {
 
   async* stream(options) {
     const { token, refreshToken, jamId, signal } = options;
+    const scopes = Array.isArray(options.scopes)
+      ? [...new Set(options.scopes.filter((scope) => typeof scope === "string" && scope.trim()).map((scope) => scope.trim()))]
+      : [];
+    if (scopes.length === 0)
+      scopes.push(`jam:${jamId}`);
     if (Date.now() < this.unavailableUntil)
       throw new RealtimeUnavailableError("Capy 实时连接暂时不可用");
     const Impl = this.WebSocketImpl;
@@ -112,6 +117,8 @@ export class RealtimeClient {
     let opened = false;
     let subscribed = false;
     let emitted = false;
+    let emittedText = "";
+    let finalMessageSeen = false;
     let settled = false;
     let lastToken = token;
     let connectTimer = null;
@@ -277,6 +284,36 @@ export class RealtimeClient {
       }, this.pingIntervalMs);
       pingTimer.unref?.();
     };
+    const emitDelta = (text) => {
+      if (!text || finalMessageSeen)
+        return;
+      emittedText += text;
+      emitted = true;
+      this.unavailableUntil = 0;
+      push({ type: "delta", text });
+    };
+    const emitFinalText = (text) => {
+      if (!text || finalMessageSeen)
+        return;
+      if (emittedText && text === emittedText)
+        return;
+      if (emittedText && text.startsWith(emittedText)) {
+        const suffix = text.slice(emittedText.length);
+        if (!suffix)
+          return;
+        emittedText = text;
+        emitted = true;
+        this.unavailableUntil = 0;
+        push({ type: "delta", text: suffix });
+        return;
+      }
+      if (emittedText)
+        return;
+      emittedText = text;
+      emitted = true;
+      this.unavailableUntil = 0;
+      push({ type: "delta", text });
+    };
     const handleDelta = (delta) => {
       if (!delta || typeof delta !== "object" || Array.isArray(delta))
         return;
@@ -287,9 +324,15 @@ export class RealtimeClient {
         if (!event || typeof event !== "object" || Array.isArray(event))
           return;
         if (event.type === "text-delta" && typeof event.text === "string" && event.text) {
-          emitted = true;
-          this.unavailableUntil = 0;
-          push({ type: "delta", text: event.text });
+          emitDelta(event.text);
+          return;
+        }
+        if (event.type === "tool-call" && event.name === "message_user") {
+          const input = event.input;
+          if (input && typeof input === "object" && input.state === "final" && typeof input.text === "string" && input.text) {
+            emitFinalText(input.text);
+            finalMessageSeen = true;
+          }
           return;
         }
         if (event.type === "provider-error") {
@@ -373,7 +416,7 @@ export class RealtimeClient {
       send({ type: "auth", token });
       send({
         type: "subscribe",
-        scopes: [`jam:${jamId}`],
+        scopes,
         jamOnlyTables: JAM_ONLY_TABLES
       });
       startHeartbeat();

@@ -224,6 +224,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }))
   const publicApi = new CapyPublicClient(fetchImpl)
   const realtimeEnabled = _options?.realtime !== false && String(process.env.MAGPIE_CAPY_REALTIME ?? "1").trim().toLowerCase() !== "0"
+  const prewarmDevice = _options?.prewarmDevice !== false && String(process.env.MAGPIE_CAPY_PREWARM_DEVICE ?? "1").trim().toLowerCase() !== "0"
+  const prewarmAbort = new AbortController()
   const realtime = realtimeEnabled ? new RealtimeClient() : undefined
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger })
@@ -250,8 +252,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     }
   }
 
+  function prewarm(session) {
+    if (!prewarmDevice || prewarmAbort.signal.aborted) return
+    void device.ensure(session, prewarmAbort.signal).catch(() => {})
+  }
+
   async function complete(credential) {
-    return authRecordOf(await login.complete(credential))
+    const session = await login.complete(credential)
+    prewarm(session)
+    return authRecordOf(session)
   }
 
   async function fetchUsage(auth) {
@@ -404,6 +413,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
             if (clerkValid) {
               try {
                 await publicApi.listModels(session.accessToken)
+                prewarm(session)
                 return authRefreshOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
               } catch (error) {
                 if (!isAuthError(error)) return undefined
@@ -605,7 +615,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
       async models(_fallback, { auth } = {}) {
         if (!auth || auth.type !== "oauth") return initialModels
         try {
-          return await modelsFor(sessionOfAuth(auth))
+          const session = sessionOfAuth(auth)
+          prewarm(session)
+          return await modelsFor(session)
         } catch (error) {
           if (isAuthError(error)) {
             throw Object.assign(new Error("Capy 登录已失效，请重新登录"), { signIn: "expired" })
@@ -623,6 +635,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     },
 
     dispose() {
+      prewarmAbort.abort()
       device.close()
     },
   }

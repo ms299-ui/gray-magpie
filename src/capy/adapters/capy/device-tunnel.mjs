@@ -748,6 +748,7 @@ export class HeadlessDevice {
   streams = new Map;
   roots = new JamRootRegistry;
   pingTimer = null;
+  connectTimer = null;
   constructor(options) {
     this.credential = options.credential;
     const Impl = options.WebSocketImpl ?? globalThis.WebSocket;
@@ -767,12 +768,14 @@ export class HeadlessDevice {
       connected: this.ready
     };
   }
-  async ensure(timeoutMs = READY_TIMEOUT_MS) {
+  async ensure(timeoutMs = READY_TIMEOUT_MS, signal) {
+    if (signal?.aborted)
+      throw abortError();
     if (this.ready && this.ws?.readyState === 1)
       return;
     if (this.connectPromise)
       return await this.connectPromise;
-    this.connectPromise = this.connect(timeoutMs);
+    this.connectPromise = this.connect(timeoutMs, signal);
     try {
       await this.connectPromise;
     } finally {
@@ -782,10 +785,19 @@ export class HeadlessDevice {
   close() {
     this.ready = false;
     this.clearPing();
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    const reject = this.readyReject;
+    this.readyResolve = null;
+    this.readyReject = null;
     try {
       this.ws?.close(1000, "headless closed");
     } catch {}
     this.ws = null;
+    if (reject)
+      reject(abortError());
   }
   clearPing() {
     if (this.pingTimer) {
@@ -800,7 +812,9 @@ export class HeadlessDevice {
     }, PING_INTERVAL_MS);
     this.pingTimer.unref?.();
   }
-  async connect(timeoutMs) {
+  async connect(timeoutMs, signal) {
+    if (signal?.aborted)
+      throw abortError();
     this.ready = false;
     const old = this.ws;
     if (old) {
@@ -839,6 +853,15 @@ export class HeadlessDevice {
       } catch {}
     }, Math.max(3000, timeoutMs));
     timer.unref?.();
+    this.connectTimer = timer;
+    const onAbort = () => {
+      const failure = abortError();
+      this.readyReject?.(failure);
+      try {
+        ws.close(1000, "aborted");
+      } catch {}
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     ws.addEventListener("open", () => {
       if (this.ws !== ws)
         return;
@@ -888,6 +911,9 @@ export class HeadlessDevice {
       await ready;
     } finally {
       clearTimeout(timer);
+      if (this.connectTimer === timer)
+        this.connectTimer = null;
+      signal?.removeEventListener("abort", onAbort);
       this.readyResolve = null;
       this.readyReject = null;
     }
@@ -1089,9 +1115,11 @@ export class HeadlessDeviceRuntime {
   WebSocketImpl;
   hardware;
   devices = new Map;
+  pendingDevices = new Set;
   inflight = new Map;
   suspendedUntil = new Map;
   suspendedLogged = new Set;
+  closed = false;
   constructor(options) {
     this.app = options.app;
     this.store = options.store;
@@ -1162,6 +1190,10 @@ export class HeadlessDeviceRuntime {
     return { id: "", name: this.deviceName, connected: false };
   }
   close() {
+    this.closed = true;
+    for (const device of this.pendingDevices)
+      device.close();
+    this.pendingDevices.clear();
     for (const device of this.devices.values())
       device.close();
     this.devices.clear();
@@ -1170,6 +1202,8 @@ export class HeadlessDeviceRuntime {
   }
   async ensureOne(session, signal) {
     const key = accountKey(session);
+    if (this.closed)
+      throw new CapyError("upstream_unavailable", "无头设备运行时已关闭");
     if (this.isSuspended(key))
       throw accountSuspendedError();
     const existing = this.devices.get(key);
@@ -1247,11 +1281,25 @@ export class HeadlessDeviceRuntime {
       this.noteReplacedDevice(oldDeviceId, credential.deviceId);
       device = await this.connect(credential, signal, probeSuspended);
     }
-    const connected = await this.waitConnected(jwt, session.orgId, credential.deviceId, signal, session.clientId);
+    let connected;
+    try {
+      connected = await this.waitConnected(jwt, session.orgId, credential.deviceId, signal, session.clientId);
+    } catch (error) {
+      this.pendingDevices.delete(device);
+      device.close();
+      throw error;
+    }
     if (!connected) {
+      this.pendingDevices.delete(device);
       device.close();
       throw new CapyError("upstream_unavailable", "无头设备已连上隧道，但服务端没有标记 connected");
     }
+    if (this.closed) {
+      this.pendingDevices.delete(device);
+      device.close();
+      throw new CapyError("upstream_unavailable", "无头设备运行时已关闭");
+    }
+    this.pendingDevices.delete(device);
     this.suspendedUntil.delete(key);
     this.suspendedLogged.delete(key);
     this.devices.set(key, device);
@@ -1276,10 +1324,12 @@ export class HeadlessDeviceRuntime {
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
       });
+      this.pendingDevices.add(device);
       try {
-        await device.ensure();
+        await device.ensure(undefined, signal);
         return device;
       } catch (error) {
+        this.pendingDevices.delete(device);
         lastError = error;
         this.logger?.warn("capy device connect failed", {
           attempt,
@@ -1287,7 +1337,7 @@ export class HeadlessDeviceRuntime {
           message: errorText(error)
         });
         device.close();
-        if (isAccountSuspended(error))
+        if (this.closed || isAccountSuspended(error) || signal?.aborted)
           break;
         if (!probed && typeof probeSuspended === "function") {
           probed = true;
@@ -1356,6 +1406,11 @@ export class HeadlessDeviceRuntime {
     }
     return false;
   }
+}
+function abortError() {
+  const failure = new Error("连接 Capy 设备隧道已取消");
+  failure.code = "device_connect_aborted";
+  return failure;
 }
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);

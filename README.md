@@ -20,7 +20,8 @@
 
 - **三种登录方式** —— Windows 本机 Capy 客户端导入（DPAPI + AES-256-GCM，只读凭据）、浏览器 CDP 登录（Chrome / Edge / Chromium / Brave）、两框 Cookie 登录（支持 Cookie-Editor JSON；缺 sessionId 时自动调用 Clerk `/v1/client` 发现 active 会话）。Clerk 换票与发现请求按桌面端原生客户端对齐：`_is_native=1`、`__clerk_api_version=2026-08-20`、`_clerk_js_version=6.43.1`、`authorization: Bearer <clientJwt>`、`priority: u=4, i`。
 - **桌面端协议对齐** —— 请求头使用 `Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3` UA、完整五项 `x-capy-client-features`、每账号持久化的 32 位十六进制 `x-capy-client-id`、IANA `x-capy-client-timezone`、`x-capy-client-surface: desktop` 与逐请求 `traceparent`；`/events` 与 `POST /jams/by-id` 等 store worker 端点使用 `x-capy-timezone` 且不带 client-id/sec-ch-ua，与桌面端两套请求头一致。
-- **realtime 优先与回退** —— 对话优先连接桌面端 realtime WebSocket（`auth` + `subscribe`，消费 `text-delta`/`run-end`/`turn-end`）；未产出文本前连接失败自动回退公共 API SSE，已产出文本后断开直接报错并中断线程；连接失败退避 60 秒，可用 `MAGPIE_CAPY_REALTIME=0` 关闭。
+- **realtime 优先与回退** —— 对话优先连接桌面端 realtime WebSocket（`auth` + `subscribe`，消费 `text-delta`/`message_user` final/`run-end`/`turn-end`）；未产出文本前连接失败自动回退公共 API SSE，已产出文本后断开直接报错并中断线程；连接失败退避 60 秒，可用 `MAGPIE_CAPY_REALTIME=0` 关闭。
+- **性能优化** —— 桌面版本探测后台进行，不阻塞首个请求；`createJam` 已返回 `ask` 时跳过额外 `getJam`；登录/刷新/模型列表时后台预热设备隧道（`MAGPIE_CAPY_PREWARM_DEVICE=0` 可关闭），首次对话无需等待设备连接。
 - **createJam 对齐** —— 只发送有值字段（不显式 null），`clientKey` 默认等于 `requestId`（ULID），`model` 只带 `modelId` 与可选 `reasoningMode`/`modes`，`device` 为 `{ deviceId, workspace: { kind: "worktree" } }`；`promptVariant` 默认不发（桌面端默认 `default`），需要时可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。生产版 0.13.1 不发送 `deviceGrant`，本插件同样不实现。
 - **无头设备隧道** —— WebSocket 握手带 `x-capy-device-sso-refusal: 1`；hello 使用 `clientVersion: "desktop 0.13.1"`、`desktop: true`、持久化 `installId` 与本机 `hardware` 信息（Windows 下探测 `formFactor`/`vendor`/`model`/`modelIdentifier` 及 CPU/内存/OS）；支持 `session-config`、`workspaces-changed`、`ready`、`ping`/`pong` 与 10 秒客户端 ping。
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
@@ -112,6 +113,7 @@ npm pack --dry-run
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
+| `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
 | `MAGPIE_CAPY_MACHINE_TOOLS` | `files`（默认）/ `full` / `off` |
