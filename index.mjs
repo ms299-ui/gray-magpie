@@ -645,9 +645,12 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               if (isResponses && requestBody.previousResponseId && !previousEntry)
                 return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 不存在或已过期"))
               let activeThreadId = ""
-              const onAbort = () => {
+              let canceled = false
+              const cancelActive = () => {
+                canceled = true
                 if (activeThreadId) void chat.cancel(session, activeThreadId)
               }
+              const onAbort = () => cancelActive()
               signal?.addEventListener("abort", onAbort, { once: true })
               try {
                 const run = {
@@ -662,7 +665,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   ...(previousEntry ? { reuseEntry: previousEntry } : {}),
                   ...(isResponses && (requestBody.conversationId || requestBody.previousResponseId) ? { deltaInput: true } : {}),
                   ...(isResponses && requestBody.store !== false ? { responseId } : {}),
-                  onThread: (thread) => { activeThreadId = thread.id },
+                  onThread: (thread) => {
+                    activeThreadId = thread.id
+                    if (canceled || signal?.aborted) void chat.cancel(session, thread.id)
+                  },
                   onVariantFallback: () => { minimalGate.markUnsupported(key) },
                   ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
                 }
@@ -675,7 +681,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   model: modelId,
                   created: Math.floor(clock.now() / 1000),
                 }
-                const onCancel = () => { if (activeThreadId) void chat.cancel(session, activeThreadId) }
+                const onCancel = () => cancelActive()
                 const allowedNames = (requestBody.tools ?? []).map((tool) => tool.function.name)
                 const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
                 const encodeText = async (streamEvents) => {

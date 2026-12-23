@@ -322,6 +322,12 @@ export class ChatUseCase {
       throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
     }
     run.onThread?.(thread);
+    if (run.signal?.aborted) {
+      try {
+        await this.options.app.interruptJam(jwt, session.orgId, thread.id, undefined, session.clientId);
+      } catch {}
+      throw new DOMException("Aborted", "AbortError");
+    }
     let detailPromise = null;
     if (!reused) {
       const createBlocked = askError(thread);
@@ -588,7 +594,8 @@ export class ChatUseCase {
       release();
       if (!completedNormally) {
         try {
-          await this.options.app.interruptJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
+          const interruptSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
+          await this.options.app.interruptJam(jwt, session.orgId, thread.id, interruptSignal, session.clientId);
         } catch {}
       }
     }

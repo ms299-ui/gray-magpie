@@ -1466,3 +1466,89 @@ test("ChatUseCase：realtime run-end failed 且 jamFailure 为 empty reply 时�
     { type: "done" },
   ])
 })
+
+test("ChatUseCase：线程创建后 signal 已中止时立即 interrupt 并抛 AbortError", async () => {
+  const calls = { interrupt: 0, signals: [] }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam(jwt, orgId, jamId, signal) {
+      calls.interrupt += 1
+      calls.signals.push(signal)
+    },
+  }
+  const publicApi = { async* streamThread() { throw new Error("should not stream") } }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true })
+  const controller = new AbortController()
+  await assert.rejects(async () => {
+    for await (const event of chat.stream(session, {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+    }, { modelId: "m", signal: controller.signal, onThread: () => controller.abort() })) {
+      void event
+    }
+  }, (error) => error instanceof DOMException && error.name === "AbortError")
+  assert.equal(calls.interrupt, 1)
+  assert.equal(calls.signals[0], undefined)
+})
+
+test("ChatUseCase：流被提前关闭时 interrupt 使用未中止的信号", async () => {
+  const calls = { interrupt: 0, signalAborted: [] }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam(jwt, orgId, jamId, signal) {
+      calls.interrupt += 1
+      calls.signalAborted.push(signal?.aborted === true)
+    },
+  }
+  const publicApi = { async* streamThread() { throw new Error("should not fall back") } }
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      await gate
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const iterator = chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value.type, "reasoning")
+  const returned = iterator.return()
+  release()
+  await returned
+  assert.equal(calls.interrupt, 1)
+  assert.equal(calls.signalAborted[0], false)
+})
