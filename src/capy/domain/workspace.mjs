@@ -123,8 +123,8 @@ function looksWindows(value) {
 }
 
 function pathImpl(platform, ...values) {
-  if (platform === "win32" || platform === "linux" || platform === "darwin")
-    return platform === "win32" ? path.win32 : path.posix;
+  if (platform === "win32")
+    return path.win32;
   return values.some(looksWindows) ? path.win32 : path.posix;
 }
 
