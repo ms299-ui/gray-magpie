@@ -15,7 +15,7 @@ import {
 } from "../src/capy/protocol/openai.mjs"
 import { buildPrompt, escapeForPrompt } from "../src/capy/domain/chat.mjs"
 import { PromptToolBridge, parseToolCalls } from "../src/capy/application/tools.mjs"
-import { sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "../src/capy/application/tool-sniff.mjs"
+import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream, stripMessageUserEnvelopes } from "../src/capy/application/tool-sniff.mjs"
 import { collectAttachments } from "../src/capy/application/attachments.mjs"
 import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
@@ -330,6 +330,32 @@ test("sanitizeMessageUserStream：客户端工具信封原样保留", async () =
     { type: "done" },
   ]))) events.push(event)
   assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
+})
+
+test("stripMessageUserEnvelopes：正文后信封、纯信封、字符串参数与客户端工具信封", () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案" } }] })
+  assert.equal(stripMessageUserEnvelopes(`答案${envelope}`), "答案")
+  assert.equal(stripMessageUserEnvelopes(envelope), "答案")
+  const stringArgs = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: JSON.stringify({ state: "final", text: "字符串参数" }) }] })
+  assert.equal(stripMessageUserEnvelopes(stringArgs), "字符串参数")
+  const clientTool = JSON.stringify({ tool_calls: [{ name: "read", arguments: { path: "a" } }] })
+  assert.equal(stripMessageUserEnvelopes(clientTool), clientTool)
+  assert.equal(stripMessageUserEnvelopes("普通文本"), "普通文本")
+})
+
+test("sanitizeMessageUserMessages：只清 assistant 文本，保留工具调用与非文本 part", () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案" } }] })
+  const messages = [
+    { role: "user", content: `用户${envelope}` },
+    { role: "assistant", content: `答案${envelope}`, toolCalls: [{ id: "c1", name: "read", arguments: "{}" }] },
+    { role: "assistant", content: [{ type: "text", text: `答案${envelope}` }, { type: "image_url", url: "https://example.com/a.png" }] },
+  ]
+  const cleaned = sanitizeMessageUserMessages(messages)
+  assert.equal(cleaned[0].content, messages[0].content)
+  assert.equal(cleaned[1].content, "答案")
+  assert.deepEqual(cleaned[1].toolCalls, messages[1].toolCalls)
+  assert.equal(cleaned[2].content[0].text, "答案")
+  assert.equal(cleaned[2].content[1].url, "https://example.com/a.png")
 })
 
 test("encodeChatStream：tool 事件输出 tool_calls 与 finish_reason=tool_calls", async () => {

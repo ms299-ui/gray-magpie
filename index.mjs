@@ -43,7 +43,7 @@ import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
-import { sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
+import { sanitizeMessageUserMessages, sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
@@ -623,12 +623,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 const ignored = UNSUPPORTED_PARAMS.filter((name) => body[name] !== undefined)
                 if (ignored.length > 0) logger.warn("请求里不支持的参数已忽略", { params: ignored.join(",") })
               }
-              const promptTokens = estimateTokensOfMessages(requestBody.messages)
+              const messages = sanitizeMessageUserMessages(requestBody.messages)
+              const promptTokens = estimateTokensOfMessages(messages)
               const snapshot = await catalog.load(session.accessToken, signal)
               const modelId = resolveModelId(requestBody.model, snapshot.models)
               const model = snapshot.models.find((item) => item.id === modelId)
               const reasoningMode = reasoningModeOf(requestBody, model)
-              const prepared = await collectAttachments(requestBody.messages, {
+              const prepared = await collectAttachments(messages, {
                 fetchImpl,
                 directFetch: attachmentFetch,
                 ...(signal ? { signal } : {}),

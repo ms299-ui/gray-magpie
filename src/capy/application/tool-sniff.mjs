@@ -409,6 +409,100 @@ export async function* sanitizeMessageUserStream(events) {
   }
 }
 
+export function stripMessageUserEnvelopes(text) {
+  let pending = String(text ?? "");
+  let output = "";
+  let emittedText = "";
+  let messageUserSeen = false;
+  let buffering = false;
+  for (;; ) {
+    if (!pending)
+      break;
+    if (buffering) {
+      const end = objectEnd(pending);
+      if (end < 0) {
+        output += pending;
+        emittedText += pending;
+        pending = "";
+        break;
+      }
+      const objectText = pending.slice(0, end);
+      pending = pending.slice(end);
+      buffering = false;
+      const extracted = messageUserText(tryJson(objectText));
+      if (extracted !== null) {
+        if (!messageUserSeen && extracted) {
+          messageUserSeen = true;
+          const suffix = finalSuffix(emittedText, extracted);
+          if (suffix) {
+            output += suffix;
+            emittedText += suffix;
+          }
+        }
+      } else {
+        output += objectText;
+        emittedText += objectText;
+      }
+      continue;
+    }
+    const match = ENVELOPE_START.exec(pending);
+    if (match) {
+      if (match.index > 0) {
+        const before = pending.slice(0, match.index);
+        output += before;
+        emittedText += before;
+      }
+      pending = pending.slice(match.index);
+      buffering = true;
+      continue;
+    }
+    output += pending;
+    emittedText += pending;
+    pending = "";
+  }
+  return output;
+}
+
+export function sanitizeMessageUserMessages(messages) {
+  if (!Array.isArray(messages))
+    return messages;
+  let changed = false;
+  const out = messages.map((message) => {
+    if (!message || typeof message !== "object" || Array.isArray(message) || message.role !== "assistant")
+      return message;
+    const content = message.content;
+    if (typeof content === "string") {
+      const cleaned = stripMessageUserEnvelopes(content);
+      if (cleaned === content)
+        return message;
+      changed = true;
+      return { ...message, content: cleaned };
+    }
+    if (Array.isArray(content)) {
+      let partChanged = false;
+      const parts = content.map((part) => {
+        if (!part || typeof part !== "object" || Array.isArray(part))
+          return part;
+        if (part.type !== "text" && part.type !== "input_text" && part.type !== "output_text")
+          return part;
+        if (typeof part.text !== "string")
+          return part;
+        const cleaned = stripMessageUserEnvelopes(part.text);
+        if (cleaned === part.text)
+          return part;
+        partChanged = true;
+        return { ...part, text: cleaned };
+      });
+      if (!partChanged)
+        return message;
+      changed = true;
+      return { ...message, content: parts };
+    }
+    return message;
+  });
+  return changed ? out : messages;
+}
+
 async function closeQuietly(iterator) {
   try {
     await iterator.return?.(undefined);

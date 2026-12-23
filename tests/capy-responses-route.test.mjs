@@ -198,6 +198,32 @@ test("/responses：正文后的 message_user 信封不会出现在输出里", as
   });
 });
 
+test("/responses：请求历史里的 message_user 信封在发给 Capy 前被清洗", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "旧答案" } }] });
+  const { fetchImpl, calls } = makeFetch({ assistantText: "新答案" });
+  await withPlugin(fetchImpl, async (loader) => {
+    const response = await loader.fetch("https://api.capy.ai/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "anthropic/claude-fable-5",
+        input: [
+          { role: "assistant", content: `旧答案${envelope}` },
+          { role: "user", content: "继续" },
+        ],
+      }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+  });
+  const create = calls.find((call) => call.url.endsWith("/app/orgs/org_1/jams") && String(call.init.method ?? "").toUpperCase() === "POST");
+  assert.ok(create);
+  const payload = JSON.parse(create.init.body);
+  assert.match(payload.message, /旧答案/u);
+  assert.doesNotMatch(payload.message, /message_user/u);
+  assert.doesNotMatch(payload.message, /tool_calls/u);
+});
+
 test("/responses：未知 previous_response_id 返回 400 invalid_request", async () => {
   const { fetchImpl } = makeFetch();
   await withPlugin(fetchImpl, async (loader) => {
