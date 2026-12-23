@@ -25,7 +25,7 @@
 - **createJam 对齐与自动项目/工作区** —— 只发送有值字段（不显式 null），`clientKey` 默认等于 `requestId`（ULID），`model` 只带 `modelId` 与可选 `reasoningMode`/`modes`，`device` 为 `{ deviceId, workspace }`。未设置 `MAGPIE_CAPY_PROJECT_ID`/`MAGPIE_CAPY_WORKSPACE`/`MAGPIE_CAPY_DEVICE_ID` 时，按 magpie 请求头 `x-magpie-work-dir` 自动匹配 Capy 项目与设备工作区：读取 `/projects` 与 `/devices`，用最长目录前缀匹配本机已链接的文件夹，再按仓库（或项目名）匹配项目，优先选择已连接的本机桌面端设备并发送 `linked` 工作区；匹配不到时退回无项目线程。设置 `MAGPIE_CAPY_PROJECT_ID` 时走桌面端的项目端点 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，不设时走无项目端点；固定环境变量仍可覆盖自动模式。`promptVariant` 默认不发（桌面端默认 `default`），需要时可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。生产版 0.13.1 不发送 `deviceGrant`，本插件同样不实现。
 - **无头设备隧道** —— WebSocket 握手带 `x-capy-device-sso-refusal: 1`；hello 使用 `clientVersion: "desktop 0.13.1"`、`desktop: true`、持久化 `installId` 与本机 `hardware` 信息（Windows 下探测 `formFactor`/`vendor`/`model`/`modelIdentifier` 及 CPU/内存/OS）；配置 `linked` 工作区时会在 hello 与 `workspaces-changed` 上报该目录，并把机器工具根目录切到该目录；支持 `session-config`、`workspaces-changed`、`ready`、`ping`/`pong` 与 10 秒客户端 ping。
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
-- **OpenAI 兼容层** —— `/models`、`/chat/completions`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、请求体 2MB 上限。
+- **OpenAI 兼容层** —— `/models`、`/chat/completions`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、请求体 2MB 上限。工具桥把请求里的工具定义拼进提示词，并明确要求模型只使用这些工具、不调用 Capy 内置工具；模型返回 JSON 信封后由 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。
 - **额度与目录** —— 余额、Token、无头设备三条额度窗口；登录后跟随 Capy 账号目录上下架；免费模型只按厂商声明。
 - **安全默认值** —— 机器工具默认 `files`，`MAGPIE_CAPY_MACHINE_TOOLS=full` 才启用 `bash`，`off` 全部禁用；附件 URL SSRF 防护；设备 token 在 Windows 用 DPAPI 加密；路径约束防符号链接与 Windows UNC/设备路径逃逸；日志与错误脱敏。
 - **无每日签到** —— Capy 没有签到活动，`checkin` 返回 `inactive`。

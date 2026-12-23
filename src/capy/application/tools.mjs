@@ -30,6 +30,7 @@ export class PromptToolBridge {
       "You can call these tools when the user's request needs them:",
       JSON.stringify(defs, null, 2),
       "",
+      "Use only the tools listed above. Do not call Capy's built-in tools (execute, read, write, edit, bash, etc.); the client will run the tool you name and send the result back.",
       "To call a tool, reply with exactly one JSON object and nothing else:",
       '{"tool_calls":[{"name":"<tool_name>","arguments":{}}]}',
       "Do not wrap the JSON in a code fence. Do not add text before or after it.",

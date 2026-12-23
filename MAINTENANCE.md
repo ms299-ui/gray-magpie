@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.1.7` |
+| 当前版本 | `0.1.8` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、图片/PDF 附件 |
@@ -17,7 +17,7 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.1.7
+版本        0.1.8
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
@@ -27,7 +27,7 @@
 | `tests/` | 37 个 / 497 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.1.7）：
+已验证（0.1.8）：
 
 - `node --test`：497 通过 / 0 失败（37 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
@@ -37,12 +37,13 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：159 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- `npm view magpie-capy-desktop@0.1.7 version`：`0.1.7`（由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
+- `npm view magpie-capy-desktop@0.1.8 version`：`0.1.8`（由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；
 - 真实 app API 校验：`POST /app/orgs/{orgId}/projects/{projectId}/jams` 接受 `device.workspace` 的 `linked` 与 `worktree` 形状（用不存在的模型触发 `ModelSelection.Rejected`，未创建线程）；无项目端点对 `linked` 工作区返回 `A thread without a project runs on a device in a new folder, not a linked one`；
 - 自动解析：用真实账号只读验证 `WorkspaceResolver`：`F:\project\tlbb-rewrite` 与子目录解析到 TLBB 项目 + 桌面端设备 + linked 工作区，`F:\project\magpie-capy` 按项目名解析到 magpie-capy 项目，未知目录返回空；`x-magpie-work-dir` 为 percent-encoded，已解码并支持 Windows `/mnt/<盘符>` 路径；
+- 工具桥：提示词明确要求模型只使用请求里的工具、不调用 Capy 内置工具；Capy 内置工具由服务端定义，插件无法从 API 禁用，可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性；
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
 ## 三、下一步

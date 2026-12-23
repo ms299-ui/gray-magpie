@@ -178,6 +178,7 @@ test("PromptToolBridge / parseToolCalls：只接受严格信封与白名单工�
   const instruction = bridge.instruction(tools, "auto")
   assert.match(instruction, /"name": "read"/)
   assert.match(instruction, /tool_calls/)
+  assert.match(instruction, /Do not call Capy's built-in tools/)
   assert.equal(bridge.instruction(tools, "none"), "")
   assert.deepEqual(parseToolCalls('{"tool_calls":[{"name":"read","arguments":{"path":"a"}}]}', ["read"]), {
     calls: [{ name: "read", arguments: '{"path":"a"}' }],
