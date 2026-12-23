@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.6 — 2026-12-23
+
+**请求侧历史清洗**
+
+- 发给 Capy 前清洗 assistant 历史消息里的 `message_user` 工具桥信封：正文 + 信封时删除信封保留正文，只有信封时用 `state: "final"` 文本替换；只采用第一个 final 信封，避免旧历史或模型模仿把 JSON 再带回 prompt。
+- 只处理 assistant 的文本 content，不改 user/system/tool 消息，不改 `toolCalls` 与非文本 part；清洗在 `chat.stream` 之前确定性执行，线程复用的 prefix hash / `sentCount` 保持一致。
+
 ## 0.2.5 — 2026-12-23
 
 **流式首字延迟与输出清洗**

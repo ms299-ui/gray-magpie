@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.5` |
+| 当前版本 | `0.2.6` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,19 +17,19 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.5
+版本        0.2.6
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 47 个协议实现） |
-| `tests/` | 42 个 / 551 条（`node --test` 全过） |
+| `tests/` | 42 个 / 554 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.5）：
+已验证（0.2.6）：
 
-- `node --test`：551 通过 / 0 失败（42 个测试文件）；
+- `node --test`：554 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
@@ -50,6 +50,7 @@
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
+- 0.2.6：请求侧历史清洗——发给 Capy 前清洗 assistant 文本 content 里的 `message_user` 工具桥信封（正文 + 信封删信封，只有信封还原 `state: "final"` 文本，只取第一个 final 信封）；不改 user/system/tool、`toolCalls` 与非文本 part；清洗在 `chat.stream` 之前确定性执行，线程复用 prefix hash / `sentCount` 保持一致。
 - 0.2.5：流式首字延迟与输出清洗——带工具嗅探时 `reasoning` 立即产出、非工具 JSON 文本立即透传、工具调用在 reasoning 后以 `tool` 事件进入同一 SSE 流；清洗正文后的 `message_user` 工具桥信封（正文已输出则丢弃，只有信封则还原 `state: "final"` 文本）；工具提示词禁止把 `message_user` 放进 JSON 信封；新建线程时 realtime 连接与 `getJam` 并行；登录/模型列表时后台预热模型目录；SSE 带 `x-accel-buffering: no` 与 `no-transform`；机器工具拒绝消息带当前模式、允许工具列表与「不要重试」提示。
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
