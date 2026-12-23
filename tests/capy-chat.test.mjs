@@ -134,6 +134,34 @@ test("encodeChatStream：reasoning 事件发 reasoning_content，随后正文仍
   assert.equal(chunks[4].choices[0].finish_reason, "stop")
 })
 
+test("encodeChatStream：fallback 正文在 reasoning 后输出 content", async () => {
+  const meta = { id: "chatcmpl-1", model: "m", created: 123 }
+  const response = encodeChatStream(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ]), meta, { promptTokens: 2, estimateCompletionTokens: (text) => text.length })
+  const frames = parseSse(await response.text())
+  const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
+  assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
+  assert.equal(chunks[2].choices[0].delta.content, "先想")
+  assert.equal(chunks[3].choices[0].finish_reason, "stop")
+})
+
+test("组合：reasoning 回落正文经过清洗、工具嗅探与 SSE 编码", async () => {
+  const events = sniffToolStream(sanitizeMessageUserStream(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ])), ["read"])
+  const response = encodeChatStream(events, { id: "chatcmpl-1", model: "m", created: 1 }, { promptTokens: 1, estimateCompletionTokens: (text) => text.length })
+  const frames = parseSse(await response.text())
+  const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
+  assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
+  assert.equal(chunks[2].choices[0].delta.content, "先想")
+  assert.equal(chunks[3].choices[0].finish_reason, "stop")
+})
+
 test("encodeChatStream：上游错误发错误帧 + [DONE]，取消时调用 onCancel", async () => {
   const meta = { id: "chatcmpl-1", model: "m", created: 123 }
   const failed = encodeChatStream(eventsOf([
@@ -182,7 +210,9 @@ test("PromptToolBridge / parseToolCalls：只接受严格信封与白名单工�
   assert.match(instruction, /"name": "read"/)
   assert.match(instruction, /tool_calls/)
   assert.match(instruction, /Do not call Capy's built-in tools/)
+  assert.match(instruction, /directly or through this JSON envelope/)
   assert.match(instruction, /message_user/)
+  assert.match(instruction, /only native Capy tool/)
   assert.match(instruction, /Never put `message_user` in this JSON envelope/)
   assert.equal(bridge.instruction(tools, "none"), "")
   assert.deepEqual(parseToolCalls('{"tool_calls":[{"name":"read","arguments":{"path":"a"}}]}', ["read"]), {
@@ -330,6 +360,47 @@ test("sanitizeMessageUserStream：客户端工具信封原样保留", async () =
     { type: "done" },
   ]))) events.push(event)
   assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
+})
+
+test("sanitizeMessageUserStream：fallback 文本原样透传并保留标记", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "x" } }] })
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "reasoning", text: "想" },
+    { type: "delta", text: envelope, fallback: true },
+    { type: "done" },
+  ]))) events.push(event)
+  assert.equal(events[0].type, "reasoning")
+  assert.equal(events[1].fallback, true)
+  assert.equal(events[1].text, envelope)
+  assert.equal(events[2].type, "done")
+})
+
+test("sniffToolStream：fallback 文本不按工具信封解析", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "read", arguments: { path: "a" } }] })
+  const events = []
+  for await (const event of sniffToolStream(eventsOf([
+    { type: "reasoning", text: "想" },
+    { type: "delta", text: envelope, fallback: true },
+    { type: "done" },
+  ]), ["read"])) events.push(event)
+  assert.equal(events[0].type, "reasoning")
+  assert.deepEqual(events[1], { type: "delta", text: envelope, fallback: true })
+  assert.equal(events[2].type, "done")
+})
+
+test("sniffToolPrefix：fallback 文本不按工具信封解析", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "read", arguments: { path: "a" } }] })
+  const sniffed = await sniffToolPrefix(eventsOf([
+    { type: "reasoning", text: "想" },
+    { type: "delta", text: envelope, fallback: true },
+    { type: "done" },
+  ]), ["read"])
+  assert.equal(sniffed.kind, "text")
+  const events = []
+  for await (const event of sniffed.events) events.push(event)
+  assert.equal(events[1].type, "delta")
+  assert.equal(events[1].text, envelope)
 })
 
 test("stripMessageUserEnvelopes：正文后信封、纯信封、字符串参数与客户端工具信封", () => {
@@ -1213,4 +1284,185 @@ test("ChatUseCase：realtime run-end failed 时读取 jamFailure 详情", async 
   assert.equal(events.length, 1)
   assert.equal(events[0].type, "error")
   assert.equal(events[0].error.kind, "rate_limited")
+})
+
+test("ChatUseCase：realtime 只有 reasoning 后 empty reply 时回落正文", async () => {
+  const calls = { public: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = { async* streamThread() { calls.public += 1 } }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "error", error: new CapyError("upstream_error", "Capy Desktop 助手: an empty reply (the model answered nothing; try again)", { status: 502 }) }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.public, 0)
+  assert.equal(calls.interrupt, 0)
+  assert.deepEqual(events, [
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ])
+})
+
+test("ChatUseCase：realtime 只有 reasoning 就 done 时回落正文", async () => {
+  const calls = { public: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = { async* streamThread() { calls.public += 1 } }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "done" }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.public, 0)
+  assert.equal(calls.interrupt, 0)
+  assert.deepEqual(events, [
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ])
+})
+
+test("ChatUseCase：realtime 已有正文后 empty reply 不回落", async () => {
+  const calls = { public: 0, interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = { async* streamThread() { calls.public += 1 } }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "delta", text: "半" }
+      yield { type: "error", error: new CapyError("upstream_error", "Capy Desktop 助手: an empty reply (the model answered nothing; try again)", { status: 502 }) }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.public, 0)
+  assert.equal(calls.interrupt, 1)
+  assert.equal(events[0].type, "reasoning")
+  assert.equal(events[1].type, "delta")
+  assert.equal(events[2].type, "error")
+  assert.equal(events[2].error.kind, "upstream_error")
+})
+
+test("ChatUseCase：realtime run-end failed 且 jamFailure 为 empty reply 时回落正文", async () => {
+  const calls = { interrupt: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { return { id: "jam_1", status: "failed" } },
+    async getJamEvents() {
+      return [{ id: "e1", kind: "error", payload: { code: "provider_error", message: "Capy Desktop 助手: an empty reply (the model answered nothing; try again)" } }]
+    },
+    async interruptJam() { calls.interrupt += 1 },
+  }
+  const publicApi = { async* streamThread() { yield { event: "run", data: JSON.stringify({ phase: "end" }) } } }
+  const realtime = {
+    async* stream() {
+      yield { type: "reasoning", text: "先想" }
+      yield { type: "failed" }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const events = []
+  for await (const event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {
+    events.push(event)
+  }
+  assert.equal(calls.interrupt, 0)
+  assert.deepEqual(events, [
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "先想", fallback: true },
+    { type: "done" },
+  ])
 })
