@@ -160,6 +160,23 @@ test("encodeResponsesStream：reasoning + text 事件序列完整", async () => 
   assert.equal(sse.every((item, index) => item.data.sequence_number === index), true);
 });
 
+test("encodeResponsesStream：fallback 正文作为 message 输出", async () => {
+  async function* events() {
+    yield { type: "reasoning", text: "think" };
+    yield { type: "delta", text: "think", fallback: true };
+    yield { type: "done" };
+  }
+  const response = encodeResponsesStream(events(), { id: "resp_fallback", model: "m", created: 1 }, {
+    promptTokens: 2,
+    estimateCompletionTokens: (text) => text.length,
+  });
+  const sse = await readSse(response);
+  assert.equal(sse.some((item) => item.event === "response.output_text.delta" && item.data.delta === "think"), true);
+  const completed = sse.at(-1).data.response;
+  assert.deepEqual(completed.output.map((item) => item.type), ["reasoning", "message"]);
+  assert.equal(completed.output[1].content[0].text, "think");
+});
+
 test("encodeResponsesStream：reasoning 后 tool 事件输出 function_call 并完成", async () => {
   async function* events() {
     yield { type: "reasoning", text: "think" };

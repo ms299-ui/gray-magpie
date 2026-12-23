@@ -371,7 +371,7 @@ export class ChatUseCase {
       const now = this.options.clock.now();
       let boundEntry = null;
       if (reused && entry && !entry.dropped) {
-        const patch = { toolHash, modelId, needsProbe: run.toolCallDetected === true, lastUsed: now };
+        const patch = { toolHash, modelId, needsProbe: run.toolCallDetected === true || run.needsProbe === true, lastUsed: now };
         if (!run.reuseEntry && !run.deltaInput) {
           patch.sentCount = request.messages.length;
           patch.prefixHash = hashMessages(request.messages);
@@ -398,7 +398,7 @@ export class ChatUseCase {
               sentCount: request.messages.length,
               prefixHash: hashMessages(request.messages),
               toolHash,
-              needsProbe: run.toolCallDetected === true,
+              needsProbe: run.toolCallDetected === true || run.needsProbe === true,
               lastUsed: now,
             };
             if (current && acquired && !acquired.busy && current === acquired.entry) {
@@ -418,6 +418,22 @@ export class ChatUseCase {
     try {
       if (realtime) {
         let emitted = false;
+        let emittedText = false;
+        let reasoningText = "";
+        const promoteReasoning = () => {
+          if (emittedText || !reasoningText)
+            return false;
+          emittedText = true;
+          return true;
+        };
+        const finishWithReasoning = function* (needsProbe = false) {
+          if (needsProbe)
+            run.needsProbe = true;
+          completedNormally = true;
+          finalizeThread();
+          yield { type: "delta", text: reasoningText, fallback: true };
+          yield { type: "done" };
+        };
         try {
           const events = (async function* () {
             try {
@@ -436,14 +452,25 @@ export class ChatUseCase {
             }
           })();
           for await (const event of events) {
-            if (event.type === "delta" || event.type === "reasoning") {
+            if (event.type === "reasoning") {
               emitted = true;
+              reasoningText += event.text;
+              yield event;
+              continue;
+            }
+            if (event.type === "delta") {
+              emitted = true;
+              emittedText = true;
               yield event;
               continue;
             }
             if (event.type === "done") {
               if (!emitted)
                 break;
+              if (promoteReasoning()) {
+                yield* finishWithReasoning();
+                return;
+              }
               completedNormally = true;
               finalizeThread();
               yield event;
@@ -451,6 +478,10 @@ export class ChatUseCase {
             }
             if (event.type === "failed") {
               const failure = await this.jamFailure(jwt, session.orgId, thread.id, run.signal, session.clientId);
+              if (isEmptyReplyError(failure) && promoteReasoning()) {
+                yield* finishWithReasoning(true);
+                return;
+              }
               yield {
                 type: "error",
                 error: failure ?? new CapyError("upstream_error", "Capy 线程失败，但没有返回错误详情")
@@ -458,6 +489,10 @@ export class ChatUseCase {
               return;
             }
             if (event.type === "error") {
+              if (isEmptyReplyError(event.error) && promoteReasoning()) {
+                yield* finishWithReasoning(true);
+                return;
+              }
               if (isAccountSuspended(event.error))
                 this.options.device.noteSuspended?.(session);
               yield event;
@@ -466,6 +501,10 @@ export class ChatUseCase {
             yield event;
           }
           if (emitted) {
+            if (promoteReasoning()) {
+              yield* finishWithReasoning();
+              return;
+            }
             completedNormally = true;
             finalizeThread();
             yield { type: "done" };
@@ -478,6 +517,10 @@ export class ChatUseCase {
         } catch (error) {
           if (isAbort(error))
             throw error;
+          if (isEmptyReplyError(error) && promoteReasoning()) {
+            yield* finishWithReasoning(true);
+            return;
+          }
           if (emitted) {
             if (isAccountSuspended(error))
               this.options.device.noteSuspended?.(session);
@@ -656,6 +699,12 @@ function askError(detail) {
     return new CapyError("upstream_unavailable", ask.text || "Capy 线程需要人工/桌面端操作");
   }
   return new CapyError("upstream_error", ask.text || `Capy 线程阻塞：${ask.kind}`);
+}
+function isEmptyReplyError(error) {
+  if (!error)
+    return false;
+  const parts = [error.message, error.detail, error.code].filter((value) => typeof value === "string");
+  return /empty reply|answered nothing|empty[_-]?(?:turn|reply)/iu.test(parts.join(" "));
 }
 function mapJamError(code, message) {
   if (code === "region_unsupported")

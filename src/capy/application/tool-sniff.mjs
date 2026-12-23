@@ -84,6 +84,8 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
       return asText();
     const event = step.value;
     buffered.push(event);
+    if (event.type === "delta" && event.fallback === true)
+      return asText();
     if (event.type === "reasoning")
       continue;
     if (event.type === "delta") {
@@ -148,6 +150,12 @@ export async function* sniffToolStream(events, allowedNames, limitBytes = SNIFF_
         continue;
       }
       if (event.type === "reasoning") {
+        yield event;
+        continue;
+      }
+      if (event.type === "delta" && event.fallback === true) {
+        decided = true;
+        yield* flush();
         yield event;
         continue;
       }
@@ -381,6 +389,11 @@ export async function* sanitizeMessageUserStream(events) {
       }
       const event = step.value;
       if (event.type === "reasoning") {
+        yield event;
+        continue;
+      }
+      if (event.type === "delta" && event.fallback === true) {
+        yield* processPending(true);
         yield event;
         continue;
       }
