@@ -42,6 +42,7 @@ import {
   isPathInside,
   matchProject,
   matchWorkspaceRoot,
+  normalizePathForMatch,
   normalizeWorkspace,
 } from "../src/capy/domain/workspace.mjs"
 import { LoginUseCase } from "../src/capy/application/login.mjs"
@@ -286,6 +287,8 @@ test("matchWorkspaceRoot/matchProject：按最长目录前缀匹配工作区，�
   assert.equal(matchWorkspaceRoot("F:\\other\\repo", candidates, "win32"), undefined)
   assert.equal(isPathInside("F:\\project\\tlbb-rewrite", "F:\\project\\tlbb-rewrite\\src", "win32"), true)
   assert.equal(isPathInside("F:\\project\\tlbb-rewrite", "F:\\project\\tlbb-rewrite-2", "win32"), false)
+  assert.equal(normalizePathForMatch("F:\\project\\tlbb-rewrite\\src"), "f:\\project\\tlbb-rewrite\\src")
+  assert.equal(matchWorkspaceRoot("F:\\project\\tlbb-rewrite\\src\\main.ts", candidates).root, "F:\\project\\tlbb-rewrite")
 
   const projects = [
     { id: "project_tlbb", name: "tlbb-rewrite", code: "TLBB", repos: ["wengchengjian/tlbb-rewrite"] },

@@ -118,20 +118,26 @@ export function detectGitRepo(root) {
   }
 }
 
-function pathImpl(platform) {
-  return platform === "win32" ? path.win32 : path.posix;
+function looksWindows(value) {
+  return /^[A-Za-z]:[\\/]/u.test(String(value ?? "")) || /^\\\\/u.test(String(value ?? ""));
 }
 
-export function normalizePathForMatch(value, platform = process.platform) {
-  const p = pathImpl(platform);
+function pathImpl(platform, ...values) {
+  if (platform === "win32" || platform === "linux" || platform === "darwin")
+    return platform === "win32" ? path.win32 : path.posix;
+  return values.some(looksWindows) ? path.win32 : path.posix;
+}
+
+export function normalizePathForMatch(value, platform) {
+  const p = pathImpl(platform, value);
   const resolved = p.resolve(String(value ?? ""));
-  return platform === "win32" ? resolved.toLowerCase() : resolved;
+  return p === path.win32 ? resolved.toLowerCase() : resolved;
 }
 
-export function isPathInside(root, target, platform = process.platform) {
-  const p = pathImpl(platform);
-  const base = normalizePathForMatch(root, platform);
-  const abs = normalizePathForMatch(target, platform);
+export function isPathInside(root, target, platform) {
+  const p = pathImpl(platform, root, target);
+  const base = normalizePathForMatch(root, p === path.win32 ? "win32" : "linux");
+  const abs = normalizePathForMatch(target, p === path.win32 ? "win32" : "linux");
   const rel = p.relative(base, abs);
   return rel === "" || rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }
