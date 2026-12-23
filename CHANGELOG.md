@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.8 — 2026-12-23
+
+**取消与孤立线程修复**
+
+- 修复 opencode 停止/断开请求后 Capy 线程仍在运行的问题：`chat.stream` 收尾不再用已经中止的 `run.signal` 调用 `interruptJam`，改用独立的 5 秒超时信号；请求中止或响应流取消时立即取消当前线程；线程创建后若请求已中止，也会立即 `interrupt` 并抛出 `AbortError`。
+- 修复取消发生在 `createJam` 返回之前时 `activeThreadId` 尚为空、无法取消的竞态：`onThread` 记住取消标记，线程一旦创建就补发 `chat.cancel`。
+- 0.2.6 的空回复重试循环会让 opencode 每次重试都新建一个 Capy 线程（重试时历史只有 system+user，无法派生会话键）；0.2.7 的 reasoning-only 回落已阻止重试，0.2.8 补齐取消路径，确保用户停止后不再留下运行中的线程。
+
 ## 0.2.7 — 2026-12-23
 
 **思考循环与空回复修复**
