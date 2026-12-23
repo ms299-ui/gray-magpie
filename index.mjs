@@ -615,8 +615,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               const files = prepared.attachments.length > 0
                 ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
                 : []
-              if (isResponses && requestBody.previousResponseId && files.length > 0)
-                return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 暂不支持带附件的请求"))
+              if (isResponses && (requestBody.previousResponseId || requestBody.conversationId) && files.length > 0)
+                return encodeErrorResponse(new CapyError("invalid_request", "Responses 会话复用暂不支持带附件的请求"))
               const conversation = conversationOf(input, init)
               const responseId = isResponses ? `resp_${ids.ulid()}` : ""
               const previousEntry = isResponses && requestBody.previousResponseId

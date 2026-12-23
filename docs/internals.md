@@ -198,7 +198,7 @@
 - 会话键：`conversation`（字符串或 `{ id }`）、`metadata.conversation_id`/`conversationId`/`session_id`/`sessionId`、`prompt_cache_key` 与 magpie 会话头共同决定线程复用键。
 - 非流式：返回 `{ id, object: "response", created_at, status: "completed", model, output, usage }`；`output` 可包含 `reasoning`、`message` 与 `function_call` 项；`usage` 使用 `input_tokens`/`output_tokens`/`total_tokens` 与 `output_tokens_details.reasoning_tokens`。
 - 流式：按顺序发送 `response.created`、`response.output_item.added`、`response.reasoning_summary_part.added`、`response.reasoning_summary_text.delta`、`response.content_part.added`、`response.output_text.delta`、`response.output_text.done`、`response.content_part.done`、`response.output_item.done`、`response.completed`；工具调用发送 `response.function_call_arguments.delta`/`done`；错误发送 `error` 与 `response.failed`。每个事件带递增 `sequence_number`。
-- `previous_response_id`：映射到 `response_id -> 线程条目`；未知或过期返回 400 `invalid_request`；`store: false` 不保存映射。新响应 id 在线程成功完成后绑定，失败不绑定。
+- `previous_response_id`：映射到 `response_id -> 线程条目`；未知或过期返回 400 `invalid_request`；`store: false` 不保存映射。新响应 id 在线程成功完成后绑定，失败不绑定。`previous_response_id`/`conversation` 与附件同时出现时返回 400 `invalid_request`，避免静默新建线程丢失上下文。
 
 ### 线程复用
 

@@ -3,6 +3,12 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.1 — 2026-12-23
+
+**Responses 会话复用附件保护**
+
+- `/responses` 使用 `previous_response_id` 或 `conversation` 且请求带图片/PDF 附件时，明确返回 400 `invalid_request`（`Responses 会话复用暂不支持带附件的请求`），不再静默新建线程导致上下文丢失；普通 `/responses` 请求、`/chat/completions` 附件与线程复用行为不变。需要带附件继续对话时，请改用完整历史输入或先上传附件后再发起新的会话。
+
 ## 0.2.0 — 2026-12-23
 
 **Responses API 与线程复用**
