@@ -1,10 +1,11 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
+import { normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
 import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
@@ -224,6 +225,57 @@ export function resolveWorktreeBase(explicit) {
   if (raw.startsWith("~/"))
     return path.join(os.homedir(), raw.slice(2));
   return raw;
+}
+function detectGitRepo(root) {
+  try {
+    const url = execFileSync("git", ["-C", root, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    const match = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/iu.exec(url);
+    return match ? `${match[1]}/${match[2]}` : "";
+  } catch {
+    return "";
+  }
+}
+function linkedWorkspaces(workspace) {
+  if (!workspace || workspace.kind !== "linked")
+    return [];
+  const entries = new Map();
+  const add = (rawRoot, repo) => {
+    const root = path.resolve(rawRoot);
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
+    let entry = entries.get(key);
+    if (!entry) {
+      entry = { root, repos: [] };
+      entries.set(key, entry);
+    }
+    if (repo && !entry.repos.includes(repo))
+      entry.repos.push(repo);
+  };
+  add(workspace.root);
+  if (workspace.roots) {
+    for (const [repo, root] of Object.entries(workspace.roots))
+      add(root, repo);
+  }
+  return [...entries.values()].map(({ root, repos }) => {
+    const missing = !fs.existsSync(root);
+    if (repos.length === 0 && !missing) {
+      const detected = detectGitRepo(root);
+      if (detected)
+        repos.push(detected);
+    }
+    return {
+      root,
+      repos,
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing
+    };
+  });
 }
 function stateDir() {
   const override = String(process.env.MAGPIE_CAPY_STATE_DIR ?? "").trim();
@@ -596,6 +648,19 @@ export async function machineResult(handler, params, context) {
   if (refusal)
     return fail("MachineServer.Unavailable", refusal);
   if (handler === "worktree_ensure") {
+    if (ctx.linkedRoot) {
+      const linkedRoot = path.resolve(ctx.linkedRoot);
+      let created = false;
+      if (!fs.existsSync(linkedRoot)) {
+        try {
+          fs.mkdirSync(linkedRoot, { recursive: true, mode: 448 });
+          created = true;
+        } catch (error) {
+          return fileFailure(error);
+        }
+      }
+      return ok({ root: linkedRoot, created, checkouts: [] });
+    }
     const requested = String(params.root ?? "");
     let root = "";
     let created = false;
@@ -737,6 +802,9 @@ export class HeadlessDevice {
   credential;
   WebSocketImpl;
   worktreeBase;
+  workspace;
+  defaultRoot;
+  workspaces;
   capability;
   audit;
   hardware;
@@ -757,6 +825,9 @@ export class HeadlessDevice {
     }
     this.WebSocketImpl = Impl;
     this.worktreeBase = resolveWorktreeBase(options.worktreeBase);
+    this.workspace = normalizeWorkspace(options.workspace);
+    this.defaultRoot = this.workspace?.kind === "linked" ? path.resolve(this.workspace.root) : this.worktreeBase;
+    this.workspaces = linkedWorkspaces(this.workspace);
     this.capability = options.capability ?? "files";
     this.audit = options.audit;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
@@ -871,7 +942,7 @@ export class HeadlessDevice {
         deviceId: this.credential.deviceId,
         hostname: this.credential.name || defaultDeviceName(),
         os: deviceOs(),
-        workspaces: [],
+        workspaces: this.workspaces,
         worktreeBase: this.worktreeBase,
         clientVersion: `desktop ${FALLBACK_DESKTOP_VERSION}`,
         ...Object.keys(hardware).length > 0 ? { hardware } : {},
@@ -982,7 +1053,7 @@ export class HeadlessDevice {
         } catch {}
         return;
       }
-      this.send({ type: "workspaces-changed", workspaces: [] });
+      this.send({ type: "workspaces-changed", workspaces: this.workspaces });
       this.send({ type: "ready" });
       this.startPing();
       this.readyResolve?.();
@@ -1056,10 +1127,11 @@ export class HeadlessDevice {
     } else if (stream.path.startsWith("/v1/invocations")) {
       const handler = String(record.handler ?? "");
       const params = record.params && typeof record.params === "object" ? record.params : {};
-      const root = resolveMachineRoot(stream.headers, this.worktreeBase, this.roots);
+      const root = resolveMachineRoot(stream.headers, this.defaultRoot, this.roots);
       result = await machineResult(handler, params, {
         base: this.worktreeBase,
         root,
+        ...this.workspace?.kind === "linked" ? { linkedRoot: this.defaultRoot } : {},
         capability: this.capability,
         ...this.audit ? { audit: this.audit } : {}
       });
@@ -1111,6 +1183,7 @@ export class HeadlessDeviceRuntime {
   clock;
   logger;
   deviceName;
+  workspace;
   capability;
   WebSocketImpl;
   hardware;
@@ -1127,6 +1200,7 @@ export class HeadlessDeviceRuntime {
     this.logger = options.logger;
     this.WebSocketImpl = options.WebSocketImpl;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
+    this.workspace = normalizeWorkspace(options.workspace);
     this.deviceName = options.deviceName?.trim() || defaultDeviceName();
     this.capability = machineCapabilityOf(options.env ?? process.env, (message) => {
       this.logger?.warn(message);
@@ -1320,6 +1394,7 @@ export class HeadlessDeviceRuntime {
       const device = new HeadlessDevice({
         credential,
         capability: this.capability,
+        ...this.workspace ? { workspace: this.workspace } : {},
         ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}

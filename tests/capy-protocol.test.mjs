@@ -38,6 +38,7 @@ import {
   resolveCookieCredential,
 } from "../src/capy/adapters/capy/cookie-login.mjs"
 import { authRecordOf, authRefreshOf, sessionOfAuth } from "../src/capy/adapters/host/magpie-auth.mjs"
+import { normalizeWorkspace } from "../src/capy/domain/workspace.mjs"
 import { LoginUseCase } from "../src/capy/application/login.mjs"
 import {
   ACCOUNT_SUSPENDED_TAG,
@@ -225,6 +226,70 @@ test("CapyAppClient.createJam 最小载荷不出现 files/promptVariant/reasonin
   assert.equal("promptVariant" in body, false)
   assert.equal("reasoningMode" in body.model, false)
   assert.equal(Object.values(body).some((value) => value === null), false)
+})
+
+test("normalizeWorkspace：支持 linked/worktree 简写与 JSON，拒绝非法配置", () => {
+  assert.deepEqual(normalizeWorkspace("linked:F:\\project\\tlbb-rewrite"), {
+    kind: "linked",
+    root: "F:\\project\\tlbb-rewrite",
+  })
+  assert.deepEqual(normalizeWorkspace("worktree"), { kind: "worktree" })
+  assert.deepEqual(normalizeWorkspace("worktree:owner/a,owner/b"), {
+    kind: "worktree",
+    repos: ["owner/a", "owner/b"],
+  })
+  assert.deepEqual(normalizeWorkspace(JSON.stringify({
+    kind: "linked",
+    root: "F:\\project\\tlbb-rewrite",
+    roots: { "owner/tlbb-rewrite": "F:\\project\\tlbb-rewrite" },
+  })), {
+    kind: "linked",
+    root: "F:\\project\\tlbb-rewrite",
+    roots: { "owner/tlbb-rewrite": "F:\\project\\tlbb-rewrite" },
+  })
+  assert.deepEqual(normalizeWorkspace({
+    kind: "worktree",
+    repos: ["owner/a"],
+    base: { "owner/a": "F:\\project\\a" },
+    startFromOrigin: false,
+    root: "F:\\worktrees\\jam_1",
+  }), {
+    kind: "worktree",
+    repos: ["owner/a"],
+    base: { "owner/a": "F:\\project\\a" },
+    startFromOrigin: false,
+    root: "F:\\worktrees\\jam_1",
+  })
+  assert.equal(normalizeWorkspace(""), undefined)
+  assert.equal(normalizeWorkspace(undefined), undefined)
+  assert.throws(() => normalizeWorkspace("linked:"), (error) => error?.kind === "invalid_request")
+  assert.throws(() => normalizeWorkspace("bogus"), (error) => error?.kind === "invalid_request")
+  assert.throws(() => normalizeWorkspace({ kind: "linked" }), (error) => error?.kind === "invalid_request")
+  assert.throws(() => normalizeWorkspace({ kind: "worktree", repos: "owner/a" }), (error) => error?.kind === "invalid_request")
+})
+
+test("CapyAppClient.createJam 支持项目端点与自定义 workspace", async () => {
+  const fetchImpl = fakeFetch(async () => jsonResponse({
+    id: "jam_04TEST",
+    primaryMachine: { kind: "device" },
+  }))
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.13.1" })
+  await app.createJam("jwt-token", "org_1", {
+    jamId: "jam_04TEST",
+    requestId: "req_04",
+    message: "hi",
+    modelId: "m",
+    projectId: "project_01MADSW7BBTF8NY4PHA0K86SFE",
+    deviceId: "device_1",
+    workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+  }, undefined, "0123456789abcdef0123456789abcdef")
+  assert.equal(fetchImpl.calls[0].url, "https://api.capy.ai/app/orgs/org_1/projects/project_01MADSW7BBTF8NY4PHA0K86SFE/jams")
+  const body = JSON.parse(fetchImpl.calls[0].init.body)
+  assert.equal("projectId" in body, false)
+  assert.deepEqual(body.device, {
+    deviceId: "device_1",
+    workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+  })
 })
 
 test("CapyAppClient.createJam 缺少 primaryMachine 时报 upstream_error", async () => {

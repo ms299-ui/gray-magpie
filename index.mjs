@@ -45,6 +45,7 @@ import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
 import { CapyError, isAuthError } from "./src/capy/domain/errors.mjs"
+import { normalizeWorkspace } from "./src/capy/domain/workspace.mjs"
 import {
   describeModel,
   EXTRA_FREE_MODELS,
@@ -189,6 +190,11 @@ async function textOf(events) {
 export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const providerId = String(_options?.providerId || process.env.MAGPIE_CAPY_PROVIDER_ID || PROVIDER).trim()
   const toolsEnabled = _options?.toolsEnabled !== false
+  const projectId = String(_options?.projectId ?? process.env.MAGPIE_CAPY_PROJECT_ID ?? "").trim()
+  const deviceIdOverride = String(_options?.deviceId ?? process.env.MAGPIE_CAPY_DEVICE_ID ?? "").trim()
+  const workspace = normalizeWorkspace(
+    _options?.workspace !== undefined ? _options.workspace : process.env.MAGPIE_CAPY_WORKSPACE,
+  )
   const configuredVariant = String(
     _options?.promptVariant ?? process.env.MAGPIE_CAPY_PROMPT_VARIANT ?? "auto",
   ).trim().toLowerCase()
@@ -228,7 +234,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const prewarmAbort = new AbortController()
   const realtime = realtimeEnabled ? new RealtimeClient() : undefined
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
-  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger })
+  const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace })
   const device = new DeviceUseCase(runtime)
   const login = new LoginUseCase({ app, sources: new CapyLoginSources(logger) })
   const catalog = new CatalogUseCase({
@@ -239,7 +245,19 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   const usage = new UsageUseCase({ publicApi, cache })
   const tools = new PromptToolBridge()
-  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools, toolsEnabled, realtime })
+  const chat = new ChatUseCase({
+    app,
+    publicApi,
+    device,
+    ids,
+    clock,
+    tools,
+    toolsEnabled,
+    realtime,
+    projectId,
+    deviceId: deviceIdOverride,
+    workspace,
+  })
   const initialModels = staticModels(providerId, toolsEnabled)
 
   async function modelsFor(session) {
@@ -253,7 +271,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }
 
   function prewarm(session) {
-    if (!prewarmDevice || prewarmAbort.signal.aborted) return
+    if (!prewarmDevice || deviceIdOverride || prewarmAbort.signal.aborted) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
   }
 

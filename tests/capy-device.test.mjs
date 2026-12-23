@@ -4,7 +4,8 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -301,6 +302,97 @@ test("HeadlessDevice hello 对齐桌面端：desktop 0.13.1、desktop:true、ins
   }
 })
 
+test("HeadlessDevice 配置 linked 工作区：hello/workspaces-changed 上报，worktree_ensure 与文件工具使用 linked root", async () => {
+  FakeWebSocket.instances = []
+  const base = tempDir()
+  const linked = tempDir()
+  writeFileSync(join(linked, "hello.txt"), "linked\n", "utf8")
+  const device = new HeadlessDevice({
+    credential: {
+      orgId: "org_1",
+      deviceId: "device_1",
+      name: "host",
+      token: "capyd_test_token",
+    },
+    WebSocketImpl: FakeWebSocket,
+    worktreeBase: base,
+    workspace: { kind: "linked", root: linked },
+    capability: "files",
+    hardware: hardwareInfo(),
+  })
+  try {
+    const pending = device.ensure(3000)
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    const hello = JSON.parse(ws.sent[0])
+    assert.deepEqual(hello.workspaces, [{
+      root: linked,
+      repos: [],
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing: false,
+    }])
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    const changed = JSON.parse(ws.sent[1])
+    assert.equal(changed.type, "workspaces-changed")
+    assert.deepEqual(changed.workspaces, hello.workspaces)
+
+    const ensured = await machineResult("worktree_ensure", { root: join(base, "ignored") }, {
+      base,
+      root: linked,
+      linkedRoot: linked,
+      capability: "files",
+    })
+    assert.equal(ensured.status, "succeeded")
+    assert.equal(ensured.result.root, linked)
+    assert.equal(ensured.result.created, false)
+
+    const read = await machineResult("read", { path: "hello.txt" }, {
+      base,
+      root: linked,
+      capability: "files",
+    })
+    assert.equal(read.status, "succeeded")
+    assert.equal(read.result.content, "linked\n")
+    device.close()
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+    rmSync(linked, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDevice linked 工作区会从 git origin 推断 repos", () => {
+  const linked = tempDir()
+  try {
+    execFileSync("git", ["init", "-q", linked], { stdio: "ignore" })
+    execFileSync("git", ["-C", linked, "remote", "add", "origin", "https://github.com/owner/repo.git"], { stdio: "ignore" })
+    const device = new HeadlessDevice({
+      credential: {
+        orgId: "org_1",
+        deviceId: "device_1",
+        name: "host",
+        token: "capyd_test_token",
+      },
+      worktreeBase: linked,
+      workspace: { kind: "linked", root: linked },
+      capability: "files",
+    })
+    assert.deepEqual(device.workspaces, [{
+      root: linked,
+      repos: ["owner/repo"],
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing: false,
+    }])
+  } finally {
+    rmSync(linked, { recursive: true, force: true })
+  }
+})
+
 test("HeadlessDevice.ensure 支持 AbortSignal 取消连接", async () => {
   FakeWebSocket.instances = []
   const base = tempDir()
@@ -371,6 +463,64 @@ test("HeadlessDeviceRuntime.close 会关闭正在连接的设备并结束 ensure
   runtime.close()
   await assert.rejects(() => pending, (error) => error?.code === "device_connect_aborted")
   assert.equal(ws.readyState, 3)
+})
+
+test("HeadlessDeviceRuntime 把 linked 工作区传给无头设备", async () => {
+  FakeWebSocket.instances = []
+  const linked = tempDir()
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async listDevices() { return [{ id: "device_1", connected: true }] },
+    async renameDevice() {},
+  }
+  const store = {
+    async load() {
+      return {
+        orgId: "org_1",
+        deviceId: "device_1",
+        name: "host",
+        token: "capyd_test_token",
+      }
+    },
+    async save() {},
+  }
+  const runtime = new HeadlessDeviceRuntime({
+    app,
+    store,
+    clock: { now: () => 1000, async sleep() {} },
+    deviceName: "host",
+    env: {},
+    WebSocketImpl: FakeWebSocket,
+    hardware: hardwareInfo(),
+    workspace: { kind: "linked", root: linked },
+  })
+  const session = {
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+  }
+  try {
+    const pending = runtime.ensure(session)
+    await new Promise((resolve) => setImmediate(resolve))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    const hello = JSON.parse(ws.sent[0])
+    assert.deepEqual(hello.workspaces, [{
+      root: linked,
+      repos: [],
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing: false,
+    }])
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    runtime.close()
+  } finally {
+    runtime.close()
+    rmSync(linked, { recursive: true, force: true })
+  }
 })
 
 test("HeadlessDevice 拒绝组织不匹配的 session-config", async () => {

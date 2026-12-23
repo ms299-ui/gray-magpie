@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.5 — 2026-12-23
+
+**项目与设备工作区**
+
+- `createJam` 支持项目与自定义 `device.workspace`：设置 `MAGPIE_CAPY_PROJECT_ID` 时走桌面端的项目端点 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，不设时走无项目端点；新增 `MAGPIE_CAPY_DEVICE_ID`、`MAGPIE_CAPY_WORKSPACE`（`linked:<目录>`、`worktree[:repo1,repo2]` 或 JSON），默认仍为 `{ kind: "worktree" }`。
+- 无头设备配置 `linked` 工作区时，在 `hello` 与 `workspaces-changed` 上报该目录，并把 `worktree_ensure` 与机器工具根目录切到该目录，修复线程落在空 worktree、文件工具被钉死在空目录的问题。
+- 设置 `MAGPIE_CAPY_DEVICE_ID` 指向其他设备（例如已登录的 Capy 桌面端设备）时，不再连接插件自己的无头设备。
+
 ## 0.1.4 — 2026-12-22
 
 **发布自动化与 CI 修复**

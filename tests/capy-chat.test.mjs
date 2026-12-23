@@ -364,6 +364,65 @@ test("ChatUseCase：createJam 带 clientKey=requestId 与 clientId，SSE 归一�
   ])
 })
 
+test("ChatUseCase：projectId/workspace 透传到 createJam，deviceId 覆盖时跳过无头设备", async () => {
+  const calls = { create: [], ensure: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input, signal, clientId) {
+      calls.create.push({ jwt, orgId, input, clientId })
+      return { id: "jam_1", primaryMachine: { kind: "device" }, ask: null }
+    },
+    async getJam() { throw new Error("should not reach getJam") },
+    async getJamEvents() { return [] },
+    async interruptJam() {},
+  }
+  const publicApi = {
+    async* streamThread() {
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "OK" }) }
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    },
+  }
+  const device = {
+    async ensure() {
+      calls.ensure += 1
+      return { id: "device_headless" }
+    },
+  }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({
+    app,
+    publicApi,
+    device,
+    ids,
+    clock,
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    projectId: "project_01MADSW7BBTF8NY4PHA0K86SFE",
+    deviceId: "device_desktop",
+    workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+  })
+  for await (const _event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })) {}
+  assert.equal(calls.ensure, 0)
+  assert.equal(calls.create.length, 1)
+  const created = calls.create[0]
+  assert.equal(created.input.projectId, "project_01MADSW7BBTF8NY4PHA0K86SFE")
+  assert.equal(created.input.deviceId, "device_desktop")
+  assert.deepEqual(created.input.workspace, { kind: "linked", root: "F:\\project\\tlbb-rewrite" })
+})
+
 test("ChatUseCase：createJam 返回 ask 时跳过 getJam，直接进入流", async () => {
   const calls = { get: 0, interrupt: 0 }
   const session = {

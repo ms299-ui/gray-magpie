@@ -99,10 +99,15 @@
   "files": [{ "fileId": "...", "name": "...", "mediaType": "...", "sizeBytes": 123 }],
   "clientKey": "<与 requestId 相同的 ULID>",
   "model": { "modelId": "...", "reasoningMode": "high" },
-  "device": { "deviceId": "device_...", "workspace": { "kind": "worktree" } }
+  "device": {
+    "deviceId": "device_...",
+    "workspace": { "kind": "linked", "root": "F:\\project\\tlbb-rewrite" }
+  }
 }
 ```
 
+- 项目不在 body 里：桌面端有项目时走 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，无项目时走 `POST /app/orgs/{orgId}/jams`。`MAGPIE_CAPY_PROJECT_ID` 设置后本插件走项目端点；不设时走无项目端点。
+- `device.workspace` 来自 `MAGPIE_CAPY_WORKSPACE`，支持 `linked`（`root`，可选 `roots` 映射）与 `worktree`（可选 `repos`、`base`、`startFromOrigin`、`root`）；不设时仍是 `{ "kind": "worktree" }`。`MAGPIE_CAPY_DEVICE_ID` 可覆盖 `device.deviceId`，此时插件不再连接自己的无头设备。
 - `files`、`promptVariant`、`reasoningMode` 仅在存在时出现。
 - `model.modes` 仅在需要时出现；`model.reasoningMode` 只在模型声明的 `reasoningModes` 内发送。
 - `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，本插件以 0.13.1 代码为准。
@@ -122,7 +127,16 @@
   "deviceId": "device_...",
   "hostname": "...",
   "os": "win32",
-  "workspaces": [],
+  "workspaces": [
+    {
+      "root": "F:\\project\\tlbb-rewrite",
+      "repos": [],
+      "dirty": false,
+      "insertions": 0,
+      "deletions": 0,
+      "missing": false
+    }
+  ],
   "worktreeBase": "...",
   "clientVersion": "desktop 0.13.1",
   "hardware": {
@@ -142,12 +156,13 @@
 ```
 
 - 参考实现曾发送 `clientVersion: "magpie-headless 1.0"` 且没有 `desktop: true`；这是明显的非官方客户端信号，本插件已改为桌面端形态。
+- 配置 `MAGPIE_CAPY_WORKSPACE=linked:<目录>` 时，`hello` 与 `workspaces-changed` 上报该目录（`roots` 映射会拆成多条并按仓库归属填充 `repos`；未提供映射时会尝试从该目录的 `git remote origin` 推断 `owner/repo`）；`worktree` 工作区仍上报空数组。
 - 收到 `session-config` 后校验 `orgId`，发送 `workspaces-changed`、`ready`，并启动 10 秒客户端 `ping`（桌面端在 ready 后同样周期发送 `ping`）；收到服务端 `ping` 回 `pong`。
 - `installId` 为 `inst_` + 32 位十六进制 UUID（桌面端 `inst_${randomUUID().replaceAll("-", "")}`），随设备凭据持久化；旧状态文件缺失时生成并回写。
 - `hardware` 使用本机 CPU 型号、核心数、内存、OS 名称/版本；Windows 下在连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射桌面端字段：`formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`）；探测失败或非 Windows 回退 Node 基础字段，无效值省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 桌面端因 drive 仅支持 Linux 而省略，本插件同样省略；`trust` 在生产版无 pin 时省略。
 - 设备 token 在 Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
 - 机器工具：默认 `files`（`worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write`）；`MAGPIE_CAPY_MACHINE_TOOLS=full` 才允许 `bash`；`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。
-- 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
+- 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置 `linked` 工作区时，`worktree_ensure` 固定返回该目录，机器工具默认根目录也切到该目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
 - 账号暂停：隧道连接失败时先探测 `GET /app/me`（5 秒超时）；若返回 403 且 `_tag` 为 `capy/AccountSuspended`，关闭现有设备、不重新配对，并按账号退避 60 秒；退避期内直接返回暂停错误，不再发起隧道或配对请求。`createJam`/`getJam` 返回暂停时也会触发同一退避，且 `promptVariant` 回退不会对暂停账号重复请求。
 
 ### 4.1 realtime WebSocket
@@ -225,6 +240,9 @@
 | 变量 | 作用 |
 |---|---|
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
+| `MAGPIE_CAPY_PROJECT_ID` | 创建线程时带上的项目 id；不设则线程没有项目 |
+| `MAGPIE_CAPY_DEVICE_ID` | 覆盖 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；设置后不再连接插件自己的无头设备 |
+| `MAGPIE_CAPY_WORKSPACE` | `linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；默认 `{ kind: "worktree" }` |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |

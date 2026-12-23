@@ -193,6 +193,9 @@ export class CapyAppClient {
   }
 
   async createJam(jwt, orgId, input, signal, clientId = "") {
+    const workspace = input.workspace && typeof input.workspace === "object" && !Array.isArray(input.workspace)
+      ? input.workspace
+      : { kind: "worktree" };
     const payload = {
       jamId: input.jamId,
       requestId: input.requestId,
@@ -208,7 +211,7 @@ export class CapyAppClient {
       },
       ...input.machineSize ? { machineSize: input.machineSize } : {},
       ...input.promptVariant ? { promptVariant: input.promptVariant } : {},
-      ...input.deviceId ? { device: { deviceId: input.deviceId, workspace: { kind: "worktree" } } } : {},
+      ...input.deviceId ? { device: { deviceId: input.deviceId, workspace } } : {},
       ...input.dock ? { dock: input.dock } : {},
       ...input.cloud === true ? { cloud: true } : {},
       ...input.branches ? { branches: input.branches } : {},
@@ -217,7 +220,10 @@ export class CapyAppClient {
       ...input.personal === true ? { personal: true } : {},
       ...input.memberIds && input.memberIds.length > 0 ? { memberIds: input.memberIds } : {}
     };
-    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams`, {
+    const path = input.projectId
+      ? `/orgs/${encodeURIComponent(orgId)}/projects/${encodeURIComponent(input.projectId)}/jams`
+      : `/orgs/${encodeURIComponent(orgId)}/jams`;
+    const body = await this.json(jwt, path, {
       method: "POST",
       body: JSON.stringify(payload),
       ...signal ? { signal } : {}

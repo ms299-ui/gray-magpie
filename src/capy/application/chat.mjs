@@ -14,7 +14,8 @@ export class ChatUseCase {
     this.options = options;
   }
   async* stream(session, request, run = {}) {
-    const device = await this.options.device.ensure(session, run.signal);
+    const device = this.options.deviceId ? null : await this.options.device.ensure(session, run.signal);
+    const deviceId = this.options.deviceId || device.id;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
     const jwt = await this.sessionJwt(session, run.signal);
@@ -27,7 +28,9 @@ export class ChatUseCase {
         clientKey: requestId,
         message: prompt,
         modelId,
-        deviceId: device.id,
+        deviceId,
+        ...this.options.projectId ? { projectId: this.options.projectId } : {},
+        ...this.options.workspace ? { workspace: this.options.workspace } : {},
         ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
         ...run.files && run.files.length > 0 ? { files: run.files } : {},
         ...promptVariant ? { promptVariant } : {}
