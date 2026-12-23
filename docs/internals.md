@@ -189,6 +189,25 @@
 - 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 60 秒。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
 
+## 4.2 Responses API 与线程复用
+
+### Responses API
+
+- 路由：`POST /responses`（与 `/chat/completions` 共用模型解析、附件上传、工具桥与错误映射）。
+- 请求解析：`input` 支持字符串或数组；数组项支持 `message`（`user`/`assistant`/`system`/`developer`/`tool`）、`function_call`、`function_call_output`，忽略 `reasoning` 与 `item_reference`；`instructions` 作为 system 消息；`input_text`/`output_text`/`input_image`/`input_file` 转成内部 content parts；`function` 工具支持 `{ type: "function", name, description, parameters }` 与 `{ type: "function", function: {...} }` 两种形状；`tool_choice` 支持字符串与 `{ type: "function", name }`。
+- 会话键：`conversation`（字符串或 `{ id }`）、`metadata.conversation_id`/`conversationId`/`session_id`/`sessionId`、`prompt_cache_key` 与 magpie 会话头共同决定线程复用键。
+- 非流式：返回 `{ id, object: "response", created_at, status: "completed", model, output, usage }`；`output` 可包含 `reasoning`、`message` 与 `function_call` 项；`usage` 使用 `input_tokens`/`output_tokens`/`total_tokens` 与 `output_tokens_details.reasoning_tokens`。
+- 流式：按顺序发送 `response.created`、`response.output_item.added`、`response.reasoning_summary_part.added`、`response.reasoning_summary_text.delta`、`response.content_part.added`、`response.output_text.delta`、`response.output_text.done`、`response.content_part.done`、`response.output_item.done`、`response.completed`；工具调用发送 `response.function_call_arguments.delta`/`done`；错误发送 `error` 与 `response.failed`。每个事件带递增 `sequence_number`。
+- `previous_response_id`：映射到 `response_id -> 线程条目`；未知或过期返回 400 `invalid_request`；`store: false` 不保存映射。新响应 id 在线程成功完成后绑定，失败不绑定。
+
+### 线程复用
+
+- 会话键：`sha256(accountKey, orgId, modelId, targetKey, sessionId, subagentId, parentSubagentId, conversationId)` 前 32 位十六进制。magpie 头优先：`x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent`；回退 `x-opencode-parent-session-id`/`x-opencode-session-id`、`x-claude-code-session-id`/`x-claude-code-agent-id`/`x-claude-code-parent-agent-id`、`x-magpie-conversation`/`x-session-id`/`x-session-affinity`。lead、每个子代理、嵌套子代理（含父 id）各自独立；无声明会话时仅在消息数 ≥3 时用 system + 首条 user 派生，避免把独立单轮请求并到同一线程。
+- 复用条件：realtime 开启、无附件、账号/组织/模型/目标工作区一致、历史前缀哈希匹配、有新消息、线程空闲（距上次使用超过 90 秒或上次是工具调用提前收尾时先 `getJam` 确认 `idle`，最多等待约 2 秒）、并发占用等待 1.5 秒后仍忙则新建线程。
+- 增量投递：通过 `POST /app/orgs/{orgId}/jams/{jamId}/message`（`delivery: "queue"`，`clientKey` 为独立 UUID）发送；工具请求发送 `buildDeltaPrompt(messages[sentCount:])`，工具提示词变化时追加；从带工具切到无工具时，Chat Completions 新建线程，Responses delta 模式追加「本轮没有提供工具」说明；普通请求只发送最后一条 user 文本。成功后更新 `sentCount` 与前缀哈希；失败或取消丢弃映射。
+- 回退：`sendMessage` 返回 404/410 或 NotFound 细节时丢弃映射并新建线程；复用线程的实时流在产出前失败时不回退公共 SSE（避免回放旧事件），直接报错并中断线程。
+- 容量：默认 TTL 30 分钟、最多 256 条；`MAGPIE_CAPY_THREAD_REUSE=0` 关闭，`MAGPIE_CAPY_THREAD_TTL_MS` 与 `MAGPIE_CAPY_THREAD_MAX` 可调。
+
 ## 5. 登录与凭据
 
 ### 本机导入（Windows）
@@ -256,7 +275,10 @@
 | `MAGPIE_CAPY_DEVICE_ID` | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；不设时自动选择匹配工作区的已连接设备 |
 | `MAGPIE_CAPY_WORKSPACE` | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；不设时自动匹配 `linked`，匹配不到才用 `{ kind: "worktree" }` |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
-| `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
+| `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE；关闭时线程复用也关闭） |
+| `MAGPIE_CAPY_THREAD_REUSE` | `1`（默认，启用线程复用）/ `0`（关闭） |
+| `MAGPIE_CAPY_THREAD_TTL_MS` | 线程复用 TTL，默认 `1800000`（30 分钟） |
+| `MAGPIE_CAPY_THREAD_MAX` | 线程复用最多保留条数，默认 `256` |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
@@ -272,5 +294,6 @@
 - `baiz329/magpie-capy-server`（MIT）：主要协议实现来源，`src/capy/**` 由其 TypeScript 源码转写并修改。
 - `baijiu666/magpie-Capy`（MIT）：上游项目。
 - `miludeerforest/Capy2API`（未附许可证）：仅参考 Clerk `/v1/client` 会话发现与 `/app` 行为，未复制代码。
+- `haohaomin/capy2api-go`（MIT）：参考 Responses API 映射、会话键/增量投递与线程复用思路，未复制代码。
 
 完整版权声明见 [NOTICE.md](../NOTICE.md)。

@@ -1,0 +1,539 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ChatUseCase } from "../src/capy/application/chat.mjs";
+import {
+  ConversationRegistry,
+  conversationKeyOf,
+  derivedSeed,
+  hashMessages,
+  lastUserText,
+} from "../src/capy/application/conversation.mjs";
+import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs";
+import { PromptToolBridge } from "../src/capy/application/tools.mjs";
+import { buildDeltaPrompt } from "../src/capy/domain/chat.mjs";
+import { CapyError } from "../src/capy/domain/errors.mjs";
+
+const session = {
+  accountId: "tester",
+  uid: "user_1",
+  orgId: "org_1",
+  clientId: "0123456789abcdef0123456789abcdef",
+  accessToken: "capy_test",
+  clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+  source: "cookie",
+};
+
+function makeIds() {
+  let n = 0;
+  return {
+    ulid: () => `01J0000000000000000000000${n++}`,
+    uuid: () => `uuid-${n++}`,
+  };
+}
+
+function makeChat({ app, realtime, conversations, clock = { now: () => 1_700_000_000_000 } }) {
+  const publicApi = {
+    calls: 0,
+    async* streamThread() {
+      this.calls += 1;
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "public" }) };
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) };
+    },
+  };
+  const device = {
+    async ensure() { return { id: "device_1" } },
+    async owns() { return true },
+  };
+  const chat = new ChatUseCase({
+    app,
+    publicApi,
+    device,
+    ids: makeIds(),
+    clock,
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    realtime,
+    conversations,
+    reuseEnabled: true,
+  });
+  return { chat, publicApi };
+}
+
+function makeApp({ createId = "jam_1", sendError } = {}) {
+  const calls = { create: [], send: [], get: [], interrupt: [] };
+  let created = 0;
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input, signal, clientId) {
+      calls.create.push({ jwt, orgId, input, clientId });
+      created += 1;
+      return { id: created === 1 ? createId : `${createId}_${created}`, primaryMachine: { kind: "device" }, ask: null };
+    },
+    async sendMessage(jwt, orgId, jamId, input, signal, clientId) {
+      calls.send.push({ jwt, orgId, jamId, input, clientId });
+      if (sendError)
+        throw sendError;
+      return { id: "msg_1", deduped: false };
+    },
+    async getJam(jwt, orgId, jamId, signal, clientId) {
+      calls.get.push({ jwt, orgId, jamId, clientId });
+      return { id: jamId, status: "running" };
+    },
+    async getJamEvents() { return [] },
+    async interruptJam(jwt, orgId, jamId, signal, clientId) {
+      calls.interrupt.push({ jamId, clientId });
+    },
+  };
+  return { app, calls };
+}
+
+function makeRealtime({ fail = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async* stream({ jamId }) {
+      calls.push(jamId);
+      if (fail)
+        throw new Error("realtime down");
+      yield { type: "delta", text: "ok" };
+      yield { type: "done" };
+    },
+  };
+}
+
+async function collect(events) {
+  const out = [];
+  for await (const event of events)
+    out.push(event);
+  return out;
+}
+
+test("conversationKeyOf：lead / 子代理 / 嵌套子代理各自隔离", () => {
+  const base = { accountKey: "user_1@org_1", orgId: "org_1", modelId: "m", targetKey: "t" };
+  const lead = conversationKeyOf({ ...base, conversation: { sessionId: "s1" }, messages: [] });
+  const sub1 = conversationKeyOf({ ...base, conversation: { sessionId: "s1", subagentId: "sub1" }, messages: [] });
+  const sub2 = conversationKeyOf({ ...base, conversation: { sessionId: "s1", subagentId: "sub2" }, messages: [] });
+  const nested1 = conversationKeyOf({ ...base, conversation: { sessionId: "s1", subagentId: "sub1", parentSubagentId: "sub1" }, messages: [] });
+  const nested2 = conversationKeyOf({ ...base, conversation: { sessionId: "s1", subagentId: "sub1", parentSubagentId: "sub2" }, messages: [] });
+  assert.ok(lead);
+  assert.notEqual(lead, sub1);
+  assert.notEqual(sub1, sub2);
+  assert.notEqual(nested1, nested2);
+  assert.notEqual(sub1, nested1);
+  const otherModel = conversationKeyOf({ ...base, modelId: "m2", conversation: { sessionId: "s1" }, messages: [] });
+  assert.notEqual(lead, otherModel);
+});
+
+test("conversationKeyOf：无声明会话时至少 3 条消息才派生，且首条 user 决定种子", () => {
+  const base = { accountKey: "a", orgId: "o", modelId: "m", targetKey: "t" };
+  const one = conversationKeyOf({ ...base, conversation: {}, messages: [{ role: "user", content: "hi" }] });
+  assert.equal(one, "");
+  const three = conversationKeyOf({
+    ...base,
+    conversation: {},
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+      { role: "user", content: "again" },
+    ],
+  });
+  assert.ok(three);
+  const changed = conversationKeyOf({
+    ...base,
+    conversation: {},
+    messages: [
+      { role: "user", content: "different" },
+      { role: "assistant", content: "hello" },
+      { role: "user", content: "again" },
+    ],
+  });
+  assert.notEqual(three, changed);
+  assert.ok(derivedSeed([{ role: "user", content: "hi" }]));
+  assert.equal(lastUserText([{ role: "user", content: "first" }, { role: "assistant", content: "x" }, { role: "user", content: "last" }]), "last");
+});
+
+test("ConversationRegistry：acquire 互斥、bind/release、TTL、容量与响应映射", async () => {
+  let now = 1_000;
+  const registry = new ConversationRegistry({ ttlMs: 1_000, max: 2, now: () => now });
+  const first = await registry.acquire("k");
+  assert.equal(first.busy, false);
+  assert.equal(first.entry.jamId, "");
+  const second = await registry.acquire("k", { waitMs: 0 });
+  assert.equal(second.busy, true);
+  first.release();
+  const third = await registry.acquire("k");
+  assert.equal(third.busy, false);
+  const bound = registry.bind("k", { jamId: "jam_1", accountKey: "a", orgId: "o", modelId: "m", targetKey: "t", sentCount: 1, prefixHash: hashMessages([{ role: "user", content: "hi" }]) });
+  third.release();
+  assert.equal(registry.get("k").jamId, "jam_1");
+  registry.bindResponse("resp_1", bound);
+  assert.equal(registry.getResponse("resp_1"), bound);
+  now += 1_001;
+  assert.equal(registry.get("k"), undefined);
+  assert.equal(registry.getResponse("resp_1"), undefined);
+
+  const a = registry.bind("a", { jamId: "jam_a" });
+  registry.bind("b", { jamId: "jam_b" });
+  registry.bind("c", { jamId: "jam_c" });
+  assert.equal(registry.entries.size, 2);
+  assert.equal(registry.get("a"), undefined);
+  assert.ok(registry.get("b"));
+  assert.ok(registry.get("c"));
+  registry.drop("b");
+  assert.equal(registry.get("b"), undefined);
+  assert.equal(a.dropped, true);
+});
+
+test("buildDeltaPrompt：包含新增 user / assistant 工具调用 / tool 结果", () => {
+  const prompt = buildDeltaPrompt([
+    { role: "user", content: "查一下天气" },
+    { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "weather", arguments: "{}" }] },
+    { role: "tool", toolCallId: "c1", name: "weather", content: "晴" },
+    { role: "user", content: "那明天呢" },
+  ]);
+  assert.match(prompt, /\[user\] 查一下天气/);
+  assert.match(prompt, /\[assistant 发起了工具调用\] weather/);
+  assert.match(prompt, /\[tool 结果\] tool_call_id=c1：晴/);
+  assert.match(prompt, /\[user\] 那明天呢/);
+  assert.match(prompt, /请基于这些新消息继续/);
+});
+
+test("ChatUseCase：同一会话第二次请求复用线程并只发送增量", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const first = await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.deepEqual(first, [{ type: "delta", text: "ok" }, { type: "done" }]);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 0);
+
+  const second = await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.deepEqual(second, [{ type: "delta", text: "ok" }, { type: "done" }]);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.match(calls.send[0].input.text, /again/);
+  assert.equal(calls.send[0].input.modelId, "m");
+  assert.equal(calls.send[0].clientId, session.clientId);
+  assert.equal(realtime.calls.length, 2);
+  const entry = conversations.get(conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  }));
+  assert.equal(entry.sentCount, 3);
+  assert.equal(entry.jamId, "jam_1");
+});
+
+test("ChatUseCase：历史前缀变化时放弃复用并新建线程", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "changed" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 2);
+  assert.equal(calls.send.length, 0);
+});
+
+test("ChatUseCase：lead 与子代理、嵌套子代理各自复用独立线程", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const run = (conversation) => ({ modelId: "m", conversation });
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "lead" }] }, run({ sessionId: "s1" })));
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "sub1" }] }, run({ sessionId: "s1", subagentId: "sub1" })));
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "sub2" }] }, run({ sessionId: "s1", subagentId: "sub2" })));
+  await collect(chat.stream(session, { model: "m", messages: [{ role: "user", content: "nested" }] }, run({ sessionId: "s1", subagentId: "sub1", parentSubagentId: "sub1" })));
+  assert.equal(calls.create.length, 4);
+  assert.equal(calls.send.length, 0);
+
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "sub1" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "sub1 again" },
+    ],
+  }, run({ sessionId: "s1", subagentId: "sub1" })));
+  assert.equal(calls.create.length, 4);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1_2");
+  assert.match(calls.send[0].input.text, /sub1 again/);
+});
+
+test("ChatUseCase：previous_response_id 复用同一线程并绑定新响应 id", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, responseId: "resp_1" }));
+  const entry = conversations.getResponse("resp_1");
+  assert.ok(entry);
+  assert.equal(entry.jamId, "jam_1");
+
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "second" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, reuseEntry: entry, responseId: "resp_2" }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.match(calls.send[0].input.text, /second/);
+  assert.equal(conversations.getResponse("resp_2"), entry);
+});
+
+test("ChatUseCase：复用线程时实时流失败不回退公共 SSE，并丢弃映射", async () => {
+  const { app, calls } = makeApp();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const okRealtime = makeRealtime();
+  const { chat } = makeChat({ app, realtime: okRealtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  });
+  assert.ok(conversations.get(key));
+
+  const failing = makeRealtime({ fail: true });
+  const { chat: failingChat, publicApi } = makeChat({ app, realtime: failing, conversations });
+  const events = await collect(failingChat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(events[0].type, "error");
+  assert.equal(publicApi.calls, 0);
+  assert.equal(conversations.get(key), undefined);
+  assert.equal(calls.create.length, 1);
+});
+
+test("ChatUseCase：sendMessage 404 时回退新建线程", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  app.sendMessage = async () => {
+    throw new CapyError("upstream_error", "thread missing", { status: 404 });
+  };
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 2);
+  assert.equal(calls.send.length, 0);
+});
+
+test("ChatUseCase：带附件时不启用线程复用", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" }, files: [{ fileId: "f1" }] }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 2);
+  assert.equal(calls.send.length, 0);
+});
+
+test("ChatUseCase：Responses conversation id 的 deltaInput 只发送新输入", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "first" }],
+  }, { modelId: "m", conversation: { conversationId: "conv_1" }, deltaInput: true }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "second" }],
+  }, { modelId: "m", conversation: { conversationId: "conv_1" }, deltaInput: true }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.match(calls.send[0].input.text, /second/);
+  assert.doesNotMatch(calls.send[0].input.text, /first/);
+});
+
+test("ChatUseCase：sendMessage 非可复用错误会释放 busy 占用", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  });
+  app.sendMessage = async () => {
+    throw new CapyError("upstream_error", "boom", { status: 500 });
+  };
+  await assert.rejects(() => collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "again" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } })), /boom/u);
+  assert.equal(calls.create.length, 1);
+  assert.equal(conversations.get(key).busy, false);
+});
+
+test("ChatUseCase：工具调用提前关闭流后仍保留线程映射，下一次带工具结果复用", async () => {
+  const { app, calls } = makeApp();
+  const toolRealtime = {
+    async* stream() {
+      yield { type: "delta", text: JSON.stringify({ tool_calls: [{ name: "weather", arguments: { city: "x" } }] }) };
+    },
+  };
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime: toolRealtime, conversations });
+  const run = { modelId: "m", conversation: { sessionId: "s1" } };
+  const events = chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "weather?" }],
+    tools: [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }],
+  }, run);
+  const sniffed = await sniffToolPrefix(events, ["weather"], undefined, () => { run.toolCallDetected = true; });
+  assert.equal(sniffed.kind, "tool");
+  assert.equal(sniffed.calls[0].name, "weather");
+  const key = conversationKeyOf({
+    accountKey: "user_1@org_1",
+    orgId: "org_1",
+    modelId: "m",
+    targetKey: "",
+    conversation: { sessionId: "s1" },
+    messages: [],
+  });
+  const entry = conversations.get(key);
+  assert.ok(entry);
+  assert.equal(entry.jamId, "jam_1");
+  assert.equal(entry.needsProbe, true);
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.interrupt.length, 1);
+
+  app.getJam = async () => ({ id: "jam_1", status: "idle" });
+  const okRealtime = makeRealtime();
+  const { chat: nextChat } = makeChat({ app, realtime: okRealtime, conversations });
+  await collect(nextChat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "weather?" },
+      { role: "assistant", content: "", toolCalls: [{ id: "call_1", name: "weather", arguments: "{\"city\":\"x\"}" }] },
+      { role: "tool", toolCallId: "call_1", name: "weather", content: "晴" },
+    ],
+    tools: [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 1);
+  assert.equal(calls.send.length, 1);
+  assert.equal(calls.send[0].jamId, "jam_1");
+  assert.ok(calls.send[0].input.text.includes("[tool 结果] tool_call_id=call_1：晴"));
+});
+
+test("ChatUseCase：从带工具切到无工具时新建线程，避免沿用旧工具提示", async () => {
+  const { app, calls } = makeApp();
+  const realtime = makeRealtime();
+  const conversations = new ConversationRegistry({ now: () => 1_700_000_000_000 });
+  const { chat } = makeChat({ app, realtime, conversations });
+  const tools = [{ type: "function", function: { name: "weather", parameters: { type: "object" } } }];
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "weather?" }],
+    tools,
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  await collect(chat.stream(session, {
+    model: "m",
+    messages: [
+      { role: "user", content: "weather?" },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "no tools now" },
+    ],
+  }, { modelId: "m", conversation: { sessionId: "s1" } }));
+  assert.equal(calls.create.length, 2);
+  assert.equal(calls.send.length, 0);
+});
+
+test("ConversationRegistry：bind 替换旧条目后，旧请求不能覆盖或删除新绑定", async () => {
+  const registry = new ConversationRegistry({ now: () => 1_000 });
+  const first = await registry.acquire("k");
+  const second = await registry.acquire("k", { waitMs: 0 });
+  assert.equal(second.busy, true);
+  assert.equal(first.entry.generation, 0);
+  const bound = registry.bind("k", { jamId: "jam_new" });
+  assert.equal(bound.generation, 1);
+  assert.equal(first.entry.dropped, true);
+  assert.equal(registry.bindIfCurrent("k", first.entry, { jamId: "jam_old" }), false);
+  assert.equal(registry.get("k").jamId, "jam_new");
+  assert.equal(registry.dropIfCurrent("k", first.entry), false);
+  assert.equal(registry.get("k").jamId, "jam_new");
+  const next = registry.bind("k", { jamId: "jam_next" });
+  assert.equal(next.generation, 2);
+  assert.equal(registry.bindIfCurrent("k", bound, { jamId: "jam_old" }), false);
+  assert.equal(registry.get("k").jamId, "jam_next");
+  assert.equal(registry.dropIfCurrent("k", next), true);
+  assert.equal(registry.get("k"), undefined);
+});

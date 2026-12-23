@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.0 — 2026-12-23
+
+**Responses API 与线程复用**
+
+- 新增 OpenAI Responses API 适配：`POST /responses` 支持字符串/数组 `input`、`instructions`、`function` 工具与 `tool_choice`、`reasoning.effort`、`previous_response_id`、`conversation`/`metadata`/`prompt_cache_key` 会话键；非流式返回 `response` 对象，流式输出 `response.created`/`response.output_text.delta`/`response.reasoning_summary_text.delta`/`response.function_call_arguments.delta`/`response.completed` 等事件，工具调用映射为 `function_call` 输出项。
+- 新增 Capy 线程复用：同一账号/组织/模型/目标工作区下，按 `x-magpie-session`、`x-magpie-subagent`、`x-magpie-parent-subagent`（以及 `x-opencode-*`、`x-claude-code-*`、`x-session-id` 等回退头）隔离会话；lead 与每个子代理、嵌套子代理各自复用独立线程，历史前缀不匹配、线程忙、附件请求或实时流不可用时自动回退新建线程。
+- 复用线程时只发送新增消息（工具请求发送 delta prompt，普通请求发送最后一条 user 文本），通过 `POST /app/orgs/{orgId}/jams/{jamId}/message` 投递；`previous_response_id` 映射到同一线程，`store: false` 不保存响应映射；线程 TTL 默认 30 分钟、最多 256 条，可用 `MAGPIE_CAPY_THREAD_REUSE=0`、`MAGPIE_CAPY_THREAD_TTL_MS`、`MAGPIE_CAPY_THREAD_MAX` 调整。
+- 新增 `src/capy/application/conversation.mjs`、`src/capy/protocol/responses.mjs` 与对应测试；`CapyAppClient` 增加 `sendMessage`；`ChatUseCase` 在复用线程时只走 realtime，避免公共 SSE 回放旧事件。
+
 ## 0.1.8 — 2026-12-23
 
 **工具桥约束**

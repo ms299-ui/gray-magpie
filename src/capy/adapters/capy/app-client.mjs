@@ -306,6 +306,33 @@ export class CapyAppClient {
     };
   }
 
+  async sendMessage(jwt, orgId, jamId, input, signal, clientId = "") {
+    const payload = {
+      text: input.text,
+      ...input.modelId ? {
+        model: {
+          modelId: input.modelId,
+          ...input.reasoningMode ? { reasoningMode: input.reasoningMode } : {},
+          ...input.modes && Object.keys(input.modes).length > 0 ? { modes: input.modes } : {}
+        }
+      } : {},
+      ...input.files && input.files.length > 0 ? { files: input.files } : {},
+      ...input.mentions && input.mentions.length > 0 ? { mentions: input.mentions } : {},
+      ...input.clientKey ? { clientKey: input.clientKey } : {},
+      delivery: input.delivery ?? "queue"
+    };
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/${encodeURIComponent(jamId)}/message`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      ...signal ? { signal } : {}
+    }, {}, { maxRetries: MAX_429_RETRIES }, clientId);
+    const record = body;
+    return {
+      id: typeof record.id === "string" ? record.id : "",
+      deduped: record.deduped === true
+    };
+  }
+
   async getJam(jwt, orgId, jamId, signal, clientId = "") {
     const { body, text } = await this.request(jwt, `/orgs/${encodeURIComponent(orgId)}/jams/by-id`, {
       method: "POST",

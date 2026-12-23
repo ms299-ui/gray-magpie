@@ -40,7 +40,7 @@ class ObjectScanner {
     return this.closed;
   }
 }
-export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_LIMIT_BYTES) {
+export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_LIMIT_BYTES, onTool) {
   const iterator = events[Symbol.asyncIterator]();
   const buffered = [];
   const scanner = new ObjectScanner;
@@ -74,6 +74,9 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
         const parsed = parseToolCalls(candidate, allowedNames);
         if (!parsed)
           return asText();
+        try {
+          onTool?.({ text: candidate, calls: parsed.calls });
+        } catch {}
         await closeQuietly(iterator);
         return { kind: "tool", text: candidate, calls: parsed.calls };
       }

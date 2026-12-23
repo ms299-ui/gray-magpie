@@ -119,11 +119,11 @@ export function mapUpstream(status, body, fallback = "", retryAfterMs) {
       ...typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? { retryAfterMs } : {}
     });
   }
-  if (status === 404 || tag.endsWith("NotFound")) {
+  if (status === 404 || status === 410 || tag.endsWith("NotFound")) {
     if (/model/iu.test(tag) || /model/iu.test(code)) {
       return new CapyError("model_not_found", message || "Capy 模型不存在", { detail: tag });
     }
-    return new CapyError("upstream_error", message || "Capy 资源不存在", { status: 502, detail: tag });
+    return new CapyError("upstream_error", message || "Capy 资源不存在", { status: 502, detail: tag || "NotFound" });
   }
   if (status === 400 && /ModelSelection/iu.test(tag)) {
     return new CapyError("model_not_found", message || "Capy 不接受这个模型", { detail: tag });

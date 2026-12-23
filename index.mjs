@@ -38,6 +38,7 @@ import { collectAttachments } from "./src/capy/application/attachments.mjs"
 import { DeviceUseCase } from "./src/capy/application/device.mjs"
 import { CatalogUseCase } from "./src/capy/application/catalog.mjs"
 import { ChatUseCase } from "./src/capy/application/chat.mjs"
+import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
@@ -64,6 +65,12 @@ import {
   encodeToolCallStream,
   parseChatRequest,
 } from "./src/capy/protocol/openai.mjs"
+import {
+  encodeResponsesCompletion,
+  encodeResponsesStream,
+  encodeResponsesToolStream,
+  parseResponsesRequest,
+} from "./src/capy/protocol/responses.mjs"
 
 const PROVIDER = "capy"
 const PROVIDER_NAME = "Capy Desktop 助手"
@@ -195,6 +202,32 @@ function requestHeader(input, init, name) {
   return ""
 }
 
+function conversationOf(input, init) {
+  const magpieSession = requestHeader(input, init, "x-magpie-session").trim() || requestHeader(input, init, "x-magpie-session-id").trim()
+  const magpieSubagent = requestHeader(input, init, "x-magpie-subagent").trim() || requestHeader(input, init, "x-magpie-subagent-id").trim()
+  const magpieParent = requestHeader(input, init, "x-magpie-parent-subagent").trim() || requestHeader(input, init, "x-magpie-parent-subagent-id").trim()
+  if (magpieSession || magpieSubagent)
+    return { sessionId: magpieSession, subagentId: magpieSubagent, parentSubagentId: magpieParent, declared: true }
+  const opencodeParent = requestHeader(input, init, "x-opencode-parent-session-id").trim()
+  const opencodeSession = requestHeader(input, init, "x-opencode-session-id").trim()
+  if (opencodeParent)
+    return { sessionId: opencodeParent, subagentId: opencodeSession, parentSubagentId: "", declared: true }
+  if (opencodeSession)
+    return { sessionId: opencodeSession, subagentId: "", parentSubagentId: "", declared: true }
+  const claudeSession = requestHeader(input, init, "x-claude-code-session-id").trim()
+  if (claudeSession)
+    return {
+      sessionId: claudeSession,
+      subagentId: requestHeader(input, init, "x-claude-code-agent-id").trim(),
+      parentSubagentId: requestHeader(input, init, "x-claude-code-parent-agent-id").trim(),
+      declared: true,
+    }
+  const generic = requestHeader(input, init, "x-magpie-conversation").trim()
+    || requestHeader(input, init, "x-session-id").trim()
+    || requestHeader(input, init, "x-session-affinity").trim()
+  return { sessionId: generic, subagentId: "", parentSubagentId: "", declared: Boolean(generic) }
+}
+
 function decodeHeaderPath(value) {
   if (!value) return ""
   let decoded = value
@@ -272,6 +305,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   const prewarmDevice = _options?.prewarmDevice !== false && String(process.env.MAGPIE_CAPY_PREWARM_DEVICE ?? "1").trim().toLowerCase() !== "0"
   const prewarmAbort = new AbortController()
   const realtime = realtimeEnabled ? new RealtimeClient() : undefined
+  const reuseFlag = String(process.env.MAGPIE_CAPY_THREAD_REUSE ?? "1").trim().toLowerCase()
+  const reuseEnabled = reuseFlag !== "0" && reuseFlag !== "false" && reuseFlag !== "off"
+  const conversations = new ConversationRegistry({
+    ttlMs: Number(process.env.MAGPIE_CAPY_THREAD_TTL_MS) || undefined,
+    max: Number(process.env.MAGPIE_CAPY_THREAD_MAX) || undefined,
+    now: () => clock.now(),
+  })
   const store = new FileSecretStore(undefined, { onWarn: (message) => logger.warn(message) })
   const runtime = new HeadlessDeviceRuntime({ app, store, clock, logger, workspace })
   const device = new DeviceUseCase(runtime)
@@ -294,6 +334,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     tools,
     toolsEnabled,
     realtime,
+    conversations,
+    reuseEnabled,
     projectId,
     deviceId: deviceIdOverride,
     workspace,
@@ -540,11 +582,12 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   providerId,
                 )
               }
-              if (!/\/chat\/completions$/u.test(route)) {
+              const isResponses = /\/responses$/u.test(route)
+              if (!/\/chat\/completions$/u.test(route) && !isResponses) {
                 return encodeErrorResponse(new CapyError("not_implemented", `该端点没有实现：${method} ${url}`))
               }
               if (method !== "POST") {
-                return encodeErrorResponse(new CapyError("invalid_request", "chat/completions 只支持 POST", { status: 405 }))
+                return encodeErrorResponse(new CapyError("invalid_request", `${isResponses ? "responses" : "chat/completions"} 只支持 POST`, { status: 405 }))
               }
 
               let body
@@ -554,8 +597,8 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                 if (error instanceof CapyError) return encodeErrorResponse(error)
                 return encodeErrorResponse(new CapyError("invalid_request", "请求体不是合法 JSON"))
               }
-              const requestBody = parseChatRequest(body)
-              if (body !== null && typeof body === "object" && !Array.isArray(body)) {
+              const requestBody = isResponses ? parseResponsesRequest(body) : parseChatRequest(body)
+              if (!isResponses && body !== null && typeof body === "object" && !Array.isArray(body)) {
                 const ignored = UNSUPPORTED_PARAMS.filter((name) => body[name] !== undefined)
                 if (ignored.length > 0) logger.warn("请求里不支持的参数已忽略", { params: ignored.join(",") })
               }
@@ -572,35 +615,85 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               const files = prepared.attachments.length > 0
                 ? await publicApi.uploadFiles(session.accessToken, prepared.attachments, signal)
                 : []
+              if (isResponses && requestBody.previousResponseId && files.length > 0)
+                return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 暂不支持带附件的请求"))
+              const conversation = conversationOf(input, init)
+              const responseId = isResponses ? `resp_${ids.ulid()}` : ""
+              const previousEntry = isResponses && requestBody.previousResponseId
+                ? conversations.getResponse(requestBody.previousResponseId)
+                : undefined
+              if (isResponses && requestBody.previousResponseId && !previousEntry)
+                return encodeErrorResponse(new CapyError("invalid_request", "previous_response_id 不存在或已过期"))
               let activeThreadId = ""
               const onAbort = () => {
                 if (activeThreadId) void chat.cancel(session, activeThreadId)
               }
               signal?.addEventListener("abort", onAbort, { once: true })
               try {
-                const events = chat.stream(session, {
-                  ...requestBody,
-                  messages: prepared.messages,
-                }, {
+                const run = {
                   ...(signal ? { signal } : {}),
                   modelId,
                   ...(reasoningMode ? { reasoningMode } : {}),
                   ...(files.length > 0 ? { files } : {}),
                   ...(workDir ? { workDir } : {}),
+                  conversation: isResponses && requestBody.conversationId
+                    ? { ...conversation, conversationId: requestBody.conversationId }
+                    : conversation,
+                  ...(previousEntry ? { reuseEntry: previousEntry } : {}),
+                  ...(isResponses && (requestBody.conversationId || requestBody.previousResponseId) ? { deltaInput: true } : {}),
+                  ...(isResponses && requestBody.store !== false ? { responseId } : {}),
                   onThread: (thread) => { activeThreadId = thread.id },
                   onVariantFallback: () => { minimalGate.markUnsupported(key) },
                   ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
-                })
+                }
+                const events = chat.stream(session, {
+                  ...requestBody,
+                  messages: prepared.messages,
+                }, run)
                 const meta = {
-                  id: `chatcmpl-${ids.ulid()}`,
+                  id: isResponses ? responseId : `chatcmpl-${ids.ulid()}`,
                   model: modelId,
                   created: Math.floor(clock.now() / 1000),
                 }
-
+                const onCancel = () => { if (activeThreadId) void chat.cancel(session, activeThreadId) }
                 const allowedNames = (requestBody.tools ?? []).map((tool) => tool.function.name)
                 const wantsTools = toolsEnabled && (requestBody.tools?.length ?? 0) > 0
+                const encodeText = async (streamEvents) => {
+                  if (isResponses) {
+                    if (requestBody.stream) {
+                      return encodeResponsesStream(streamEvents, meta, {
+                        promptTokens,
+                        estimateCompletionTokens: estimateTokens,
+                      }, onCancel)
+                    }
+                    const output = await collectOutput(streamEvents)
+                    return encodeResponsesCompletion({
+                      id: meta.id,
+                      model: meta.model,
+                      createdAt: meta.created,
+                      text: output.text,
+                      reasoning: output.reasoning,
+                      usage: {
+                        promptTokens,
+                        completionTokens: estimateTokens(output.text) + estimateTokens(output.reasoning),
+                        reasoningTokens: estimateTokens(output.reasoning),
+                      },
+                    })
+                  }
+                  if (requestBody.stream) {
+                    return encodeChatStream(streamEvents, meta, {
+                      promptTokens,
+                      estimateCompletionTokens: estimateTokens,
+                    }, onCancel)
+                  }
+                  const output = await collectOutput(streamEvents)
+                  return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
+                    promptTokens,
+                    completionTokens: estimateTokens(output.text),
+                  }, output.reasoning)
+                }
                 if (wantsTools) {
-                  const sniffed = await sniffToolPrefix(events, allowedNames)
+                  const sniffed = await sniffToolPrefix(events, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     const calls = sniffed.calls.map((call) => ({
                       id: `call_${ids.ulid()}`,
@@ -608,34 +701,25 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                       arguments: call.arguments,
                     }))
                     const completionTokens = estimateTokens(calls.map((call) => `${call.name}${call.arguments}`).join(""))
+                    if (isResponses) {
+                      return requestBody.stream
+                        ? encodeResponsesToolStream(meta, calls, { promptTokens, completionTokens })
+                        : encodeResponsesCompletion({
+                          id: meta.id,
+                          model: meta.model,
+                          createdAt: meta.created,
+                          text: "",
+                          calls,
+                          usage: { promptTokens, completionTokens },
+                        })
+                    }
                     return requestBody.stream
                       ? encodeToolCallStream(meta, calls, { promptTokens, completionTokens })
                       : encodeToolCallCompletion(meta.id, meta.model, meta.created, calls, { promptTokens, completionTokens })
                   }
-                  if (requestBody.stream) {
-                    return encodeChatStream(sniffed.events, meta, {
-                      promptTokens,
-                      estimateCompletionTokens: estimateTokens,
-                    }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
-                  }
-                  const output = await collectOutput(sniffed.events)
-                  return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
-                    promptTokens,
-                    completionTokens: estimateTokens(output.text),
-                  }, output.reasoning)
+                  return await encodeText(sniffed.events)
                 }
-
-                if (requestBody.stream) {
-                  return encodeChatStream(events, meta, {
-                    promptTokens,
-                    estimateCompletionTokens: estimateTokens,
-                  }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
-                }
-                const output = await collectOutput(events)
-                return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
-                  promptTokens,
-                  completionTokens: estimateTokens(output.text),
-                }, output.reasoning)
+                return await encodeText(events)
               } finally {
                 signal?.removeEventListener("abort", onAbort)
               }

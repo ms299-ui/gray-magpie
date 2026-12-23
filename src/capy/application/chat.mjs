@@ -1,10 +1,12 @@
 import { accountKey } from "../domain/account.mjs";
-import { buildPrompt } from "../domain/chat.mjs";
+import { buildDeltaPrompt, buildPrompt, PROMPT_CHAR_LIMIT } from "../domain/chat.mjs";
 import { CapyError, isAccountSuspended } from "../domain/errors.mjs";
 import { DeviceUseCase } from "./device.mjs";
+import { conversationKeyOf, hashMessages, lastUserText } from "./conversation.mjs";
 import { PublicSseNormalizer } from "./stream.mjs";
 const JWT_TTL_MS = 50000;
 const MAX_JWT_ENTRIES = 128;
+const STALE_PROBE_MS = 90_000;
 
 export class ChatUseCase {
   options;
@@ -32,76 +34,276 @@ export class ChatUseCase {
   }
   async* stream(session, request, run = {}) {
     const jwt = await this.sessionJwt(session, run.signal);
-    const target = await this.resolveTarget(session, jwt, run);
-    const targetDeviceId = target?.deviceId;
-    const useHeadless = !targetDeviceId || await this.options.device.owns?.(session, targetDeviceId);
-    const device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
-    const deviceId = targetDeviceId || device.id;
-    const projectId = target?.projectId;
-    const workspace = target?.workspace;
-    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
-    const prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+    const account = accountKey(session);
     const modelId = run.modelId ?? request.model;
-    const create = async (promptVariant) => {
-      const requestId = this.options.ids.ulid();
-      const jamId = `jam_${this.options.ids.ulid()}`;
-      if (useHeadless && workspace?.kind === "linked" && workspace.root)
-        this.options.device.bindWorkspace?.(session, jamId, workspace.root);
-      return await this.options.app.createJam(jwt, session.orgId, {
-        jamId,
-        requestId,
-        clientKey: requestId,
-        message: prompt,
-        modelId,
-        deviceId,
-        ...projectId ? { projectId } : {},
-        ...workspace ? { workspace } : {},
-        ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
-        ...run.files && run.files.length > 0 ? { files: run.files } : {},
-        ...promptVariant ? { promptVariant } : {}
-      }, run.signal, session.clientId);
-    };
-    let thread;
-    try {
-      thread = await create(run.promptVariant);
-    } catch (error) {
-      if (isAccountSuspended(error)) {
-        this.options.device.noteSuspended?.(session);
-        throw error;
-      }
-      if (run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
-        run.onVariantFallback?.();
-        try {
-          thread = await create();
-        } catch (fallbackError) {
-          if (isAccountSuspended(fallbackError))
-            this.options.device.noteSuspended?.(session);
-          throw fallbackError;
+    const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
+    const toolHash = toolInstruction ? hashMessages([{ role: "system", content: toolInstruction }]) : "";
+    const reuseAllowed = Boolean(
+      this.options.conversations
+      && this.options.reuseEnabled !== false
+      && this.options.realtime
+      && !(run.files && run.files.length > 0)
+    );
+    let reuseEntry = run.reuseEntry;
+    if (reuseEntry && (!reuseAllowed || reuseEntry.accountKey !== account || reuseEntry.orgId !== session.orgId))
+      reuseEntry = undefined;
+
+    let target;
+    let targetKey;
+    let useHeadless;
+    let device = null;
+    let deviceId = "";
+    let projectId;
+    let workspace;
+    let key = "";
+    let acquired = null;
+    let entry = null;
+    let reused = false;
+    let deltaMessages = request.messages;
+    let sentCount = 0;
+    let prefixHash = "";
+    let release = () => {};
+    let startGeneration = 0;
+
+    if (reuseEntry) {
+      target = reuseEntry.target;
+      targetKey = reuseEntry.targetKey;
+      useHeadless = reuseEntry.useHeadless === true;
+      device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
+      deviceId = target?.deviceId || device?.id || "";
+      projectId = target?.projectId;
+      workspace = target?.workspace;
+      key = reuseEntry.key ?? run.conversationKey ?? "";
+      entry = reuseEntry;
+      reused = true;
+      deltaMessages = request.messages;
+      sentCount = 0;
+      if (entry.needsProbe === true || this.options.clock.now() - entry.lastUsed > STALE_PROBE_MS)
+        await this.waitForIdle(jwt, session.orgId, entry.jamId, run.signal, session.clientId);
+    } else {
+      target = await this.resolveTarget(session, jwt, run);
+      targetKey = targetKeyOf(target);
+      const targetDeviceId = target?.deviceId;
+      useHeadless = !targetDeviceId || await this.options.device.owns?.(session, targetDeviceId);
+      device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
+      deviceId = targetDeviceId || device.id;
+      projectId = target?.projectId;
+      workspace = target?.workspace;
+      if (reuseAllowed) {
+        key = run.conversationKey || conversationKeyOf({
+          accountKey: account,
+          orgId: session.orgId,
+          modelId,
+          targetKey,
+          conversation: run.conversation,
+          messages: request.messages,
+        });
+        if (key) {
+          acquired = await this.options.conversations.acquire(key, { waitMs: 1500 });
+          release = acquired.release;
+          startGeneration = acquired.entry?.generation ?? 0;
+          if (!acquired.busy && acquired.entry?.jamId) {
+            const candidate = acquired.entry;
+            const valid = candidate.accountKey === account
+              && candidate.orgId === session.orgId
+              && candidate.modelId === modelId
+              && candidate.targetKey === targetKey
+              && (run.deltaInput || request.messages.length > candidate.sentCount
+                && hashMessages(request.messages.slice(0, candidate.sentCount)) === candidate.prefixHash);
+            if (valid) {
+              let alive = true;
+              if (candidate.needsProbe === true || this.options.clock.now() - candidate.lastUsed > STALE_PROBE_MS)
+                alive = await this.waitForIdle(jwt, session.orgId, candidate.jamId, run.signal, session.clientId);
+              if (alive) {
+                entry = candidate;
+                reused = true;
+                deltaMessages = run.deltaInput ? request.messages : request.messages.slice(candidate.sentCount);
+                sentCount = run.deltaInput ? 0 : candidate.sentCount;
+                prefixHash = run.deltaInput ? "" : candidate.prefixHash;
+              } else {
+                this.options.conversations.drop(key);
+              }
+            } else {
+              this.options.conversations.drop(key);
+            }
+          }
         }
+      }
+    }
+
+    try {
+    let prompt = "";
+    const deltaText = () => {
+      const hasNonUser = deltaMessages.some((message) => message.role !== "user");
+      return !hasNonUser && lastUserText(deltaMessages) ? lastUserText(deltaMessages) : buildDeltaPrompt(deltaMessages, 0);
+    };
+    if (reused) {
+      if (entry.toolHash && !toolHash) {
+        if (run.reuseEntry || run.deltaInput) {
+          prompt = deltaText();
+          prompt += "\n\n本轮没有提供工具，请直接回答，不要调用任何工具。";
+        } else {
+          reused = false;
+          entry = null;
+        }
+      } else if (deltaMessages.length === 0) {
+        reused = false;
+        entry = null;
+      } else if ((request.tools ?? []).length > 0) {
+        prompt = buildDeltaPrompt(deltaMessages, 0);
+        if (toolInstruction && toolHash !== entry.toolHash)
+          prompt += `\n\n${toolInstruction}`;
       } else {
-        throw error;
+        prompt = deltaText();
+      }
+    }
+    if (!reused) {
+      prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+    }
+    if (prompt.length > PROMPT_CHAR_LIMIT)
+      throw new CapyError("invalid_request", `提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
+
+    let thread;
+    if (reused) {
+      try {
+        await this.options.app.sendMessage(jwt, session.orgId, entry.jamId, {
+          text: prompt,
+          modelId,
+          ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+          ...run.files && run.files.length > 0 ? { files: run.files } : {},
+          clientKey: this.options.ids.uuid(),
+        }, run.signal, session.clientId);
+        thread = { id: entry.jamId, primaryMachine: { kind: "device" }, reused: true };
+      } catch (error) {
+        if (isReusableThreadError(error)) {
+          if (key)
+            this.options.conversations?.dropIfCurrent(key, entry);
+          else if (entry)
+            entry.dropped = true;
+          acquired = null;
+          release = () => {};
+          reused = false;
+          entry = null;
+          prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
+        } else {
+          throw error;
+        }
+      }
+    }
+    if (!reused) {
+      const create = async (promptVariant) => {
+        const requestId = this.options.ids.ulid();
+        const jamId = `jam_${this.options.ids.ulid()}`;
+        if (useHeadless && workspace?.kind === "linked" && workspace.root)
+          this.options.device.bindWorkspace?.(session, jamId, workspace.root);
+        return await this.options.app.createJam(jwt, session.orgId, {
+          jamId,
+          requestId,
+          clientKey: requestId,
+          message: prompt,
+          modelId,
+          deviceId,
+          ...projectId ? { projectId } : {},
+          ...workspace ? { workspace } : {},
+          ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
+          ...run.files && run.files.length > 0 ? { files: run.files } : {},
+          ...promptVariant ? { promptVariant } : {}
+        }, run.signal, session.clientId);
+      };
+      try {
+        thread = await create(run.promptVariant);
+      } catch (error) {
+        if (isAccountSuspended(error)) {
+          this.options.device.noteSuspended?.(session);
+          throw error;
+        }
+        if (run.promptVariant === "minimal" && error instanceof CapyError && error.status === 403) {
+          run.onVariantFallback?.();
+          try {
+            thread = await create();
+          } catch (fallbackError) {
+            if (isAccountSuspended(fallbackError))
+              this.options.device.noteSuspended?.(session);
+            throw fallbackError;
+          }
+        } else {
+          throw error;
+        }
       }
     }
     if (thread.primaryMachine.kind !== "device") {
       throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
     }
     run.onThread?.(thread);
-    const createBlocked = askError(thread);
-    if (createBlocked)
-      throw createBlocked;
-    if (thread.ask === undefined) {
-      let detail;
-      try {
-        detail = await this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
-      } catch (error) {
-        if (isAccountSuspended(error))
-          this.options.device.noteSuspended?.(session);
-        throw error;
+    if (!reused) {
+      const createBlocked = askError(thread);
+      if (createBlocked)
+        throw createBlocked;
+      if (thread.ask === undefined) {
+        let detail;
+        try {
+          detail = await this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
+        } catch (error) {
+          if (isAccountSuspended(error))
+            this.options.device.noteSuspended?.(session);
+          throw error;
+        }
+        const blocked = askError(detail);
+        if (blocked)
+          throw blocked;
       }
-      const blocked = askError(detail);
-      if (blocked)
-        throw blocked;
     }
+    let finalized = false;
+    const finalizeThread = () => {
+      if (finalized)
+        return;
+      finalized = true;
+      const now = this.options.clock.now();
+      let boundEntry = null;
+      if (reused && entry && !entry.dropped) {
+        const patch = { toolHash, modelId, needsProbe: run.toolCallDetected === true, lastUsed: now };
+        if (!run.reuseEntry && !run.deltaInput) {
+          patch.sentCount = request.messages.length;
+          patch.prefixHash = hashMessages(request.messages);
+        }
+        if (key && this.options.conversations?.bindIfCurrent(key, entry, patch))
+          boundEntry = entry;
+        else if (!key) {
+          Object.assign(entry, patch);
+          boundEntry = entry;
+        }
+      } else if (!reused && reuseAllowed) {
+        const bindKey = key || (run.responseId ? `resp:${run.responseId}` : "");
+        if (bindKey && this.options.conversations) {
+          const current = this.options.conversations.get(bindKey);
+          if (!current || current.generation <= startGeneration) {
+            const patch = {
+              jamId: thread.id,
+              accountKey: account,
+              orgId: session.orgId,
+              modelId,
+              targetKey,
+              target,
+              useHeadless,
+              sentCount: request.messages.length,
+              prefixHash: hashMessages(request.messages),
+              toolHash,
+              needsProbe: run.toolCallDetected === true,
+              lastUsed: now,
+            };
+            if (current && acquired && !acquired.busy && current === acquired.entry) {
+              if (this.options.conversations.bindIfCurrent(bindKey, current, patch))
+                boundEntry = current;
+            } else {
+              boundEntry = this.options.conversations.bind(bindKey, patch);
+            }
+          }
+        }
+      }
+      if (run.responseId && this.options.conversations && boundEntry && !boundEntry.dropped)
+        this.options.conversations.bindResponse(run.responseId, boundEntry);
+      release();
+    };
     let completedNormally = false;
     try {
       const realtime = this.options.realtime;
@@ -123,6 +325,7 @@ export class ChatUseCase {
               if (!emitted)
                 break;
               completedNormally = true;
+              finalizeThread();
               yield event;
               return;
             }
@@ -144,7 +347,12 @@ export class ChatUseCase {
           }
           if (emitted) {
             completedNormally = true;
+            finalizeThread();
             yield { type: "done" };
+            return;
+          }
+          if (reused) {
+            yield { type: "error", error: new CapyError("upstream_unavailable", "实时流在完成前中断") };
             return;
           }
         } catch (error) {
@@ -159,7 +367,18 @@ export class ChatUseCase {
             };
             return;
           }
+          if (reused) {
+            yield {
+              type: "error",
+              error: error instanceof CapyError ? error : new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
+            };
+            return;
+          }
         }
+      }
+      if (reused) {
+        yield { type: "error", error: new CapyError("upstream_unavailable", "复用线程需要实时流") };
+        return;
       }
       const normalizer = new PublicSseNormalizer;
       for await (const frame of this.options.publicApi.streamThread(session.accessToken, thread.id, run.signal)) {
@@ -176,10 +395,13 @@ export class ChatUseCase {
         }
       }
       const finishEvents = normalizer.finish();
-      for (const event of finishEvents)
+      for (const event of finishEvents) {
+        if (event.type === "done") {
+          completedNormally = true;
+          finalizeThread();
+        }
         yield event;
-      if (finishEvents.some((event) => event.type === "done"))
-        completedNormally = true;
+      }
     } catch (error) {
       if (error instanceof CapyError) {
         yield { type: "error", error };
@@ -192,12 +414,39 @@ export class ChatUseCase {
         error: new CapyError("upstream_unavailable", errorMessage(error), { cause: error })
       };
     } finally {
+      if (completedNormally || run.toolCallDetected) {
+        finalizeThread();
+      } else if (reused) {
+        if (key)
+          this.options.conversations?.dropIfCurrent(key, entry);
+        else if (entry)
+          entry.dropped = true;
+      }
+      release();
       if (!completedNormally) {
         try {
           await this.options.app.interruptJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
         } catch {}
       }
     }
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+  async waitForIdle(jwt, orgId, jamId, signal, clientId = "") {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      if (signal?.aborted)
+        return false;
+      const detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId).catch(() => null);
+      if (detail?.status === "idle")
+        return true;
+      if (!detail || detail.status === "failed" || detail.status === "waiting")
+        return false;
+      if (attempt < 9)
+        await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return false;
   }
   async jamFailure(jwt, orgId, jamId, signal, clientId = "") {
     const detail = await this.options.app.getJam(jwt, orgId, jamId, signal, clientId).catch(() => null);
@@ -253,6 +502,23 @@ export class ChatUseCase {
         this.jwtInflight.delete(key);
     }
   }
+}
+function targetKeyOf(target) {
+  if (!target)
+    return "";
+  return JSON.stringify({
+    projectId: target.projectId ?? "",
+    deviceId: target.deviceId ?? "",
+    workspace: target.workspace ?? null,
+  });
+}
+function isReusableThreadError(error) {
+  if (!(error instanceof CapyError))
+    return false;
+  if (error.status === 404 || error.status === 410)
+    return true;
+  const detail = typeof error.detail === "string" ? error.detail : "";
+  return /NotFound|JamNotFound|ThreadNotFound|missing/iu.test(detail);
 }
 function askError(detail) {
   const ask = detail?.ask;

@@ -1,6 +1,6 @@
 import { CapyError } from "./errors.mjs";
 export const PROMPT_CHAR_LIMIT = 1e6;
-function textOfContent(content) {
+export function textOfContent(content) {
   if (typeof content === "string")
     return content;
   const parts = [];
@@ -105,6 +105,40 @@ ${escapeForPrompt(JSON.stringify(turn.toolCalls.map((call) => ({ id: call.id, na
     throw promptError(`提示词超过 ${PROMPT_CHAR_LIMIT} 字符上限，请缩短对话历史后重试`);
   }
   return prompt;
+}
+export function buildDeltaPrompt(messages, sentCount = 0) {
+  const list = Array.isArray(messages) ? messages : [];
+  const start = Number.isInteger(sentCount) && sentCount >= 0 && sentCount <= list.length ? sentCount : 0;
+  const lines = ["客户端新增了以下消息（补充在你上一轮回答之后）："];
+  for (const message of list.slice(start)) {
+    const text = textOfContent(message.content).trim();
+    if (message.role === "tool") {
+      lines.push(`- [tool 结果] tool_call_id=${message.toolCallId ?? ""}：${text || "(无输出)"}`);
+      continue;
+    }
+    if (message.role === "assistant") {
+      const calls = (message.toolCalls ?? []).map((call) => call.name).filter(Boolean);
+      if (calls.length > 0)
+        lines.push(`- [assistant 发起了工具调用] ${calls.join(", ")}`);
+      if (text)
+        lines.push(`- [assistant] ${truncate(text, 800)}`);
+      continue;
+    }
+    if (message.role === "user") {
+      lines.push(`- [user] ${text}`);
+      continue;
+    }
+    if (message.role === "system" || message.role === "developer") {
+      if (text)
+        lines.push(`- [system] ${truncate(text, 800)}`);
+    }
+  }
+  lines.push("", "请基于这些新消息继续：该调用工具就调用，能回答就直接回答。");
+  return lines.join("\n");
+}
+function truncate(text, limit) {
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit).join("")}…（已截断）` : text;
 }
 export function escapeForPrompt(text) {
   return text.replaceAll("<<<CAPY:", "<<<CAPY-ESCAPED:");

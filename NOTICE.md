@@ -68,5 +68,8 @@
 - [miludeerforest/Capy2API](https://github.com/miludeerforest/Capy2API)
   - 许可：仓库未附许可证文件；本项目未复制其代码。
   - 参考内容：Clerk `GET /v1/client` 会话发现、`/app` 接口与 realtime 轮询行为；仅作为协议行为参考，相关实现为本项目独立编写。
+- [haohaomin/capy2api-go](https://github.com/haohaomin/capy2api-go)
+  - 许可：MIT
+  - 参考内容：Responses API 请求/响应/SSE 映射、会话键与增量投递、线程复用思路；仅作为协议行为参考，本项目未复制其代码，相关实现为本项目独立编写。
 
 以上项目的版权归各自作者所有，按各自许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。
