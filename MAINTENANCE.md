@@ -37,8 +37,8 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：167 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- npm 发布：`magpie-capy-desktop@0.2.4` 已发布（dist.shasum `78b1019efc8aa508ed1a116847358c7efc9a2bad`；`latest` 已指向 `0.2.4`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
-- GitHub Release `v0.2.4` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.4；
+- npm 发布：`magpie-capy-desktop@0.2.5` 已发布（dist.shasum `f91483228ac7e0076193e15d27de5280ca859337`；`latest` 已指向 `0.2.5`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
+- GitHub Release `v0.2.5` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.5；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
