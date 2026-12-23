@@ -58,6 +58,8 @@ export async function sniffToolPrefix(events, allowedNames, limitBytes = SNIFF_L
       return asText();
     const event = step.value;
     buffered.push(event);
+    if (event.type === "reasoning")
+      continue;
     if (event.type === "delta") {
       buffer += event.text;
       bufferBytes += byteLength(event.text);

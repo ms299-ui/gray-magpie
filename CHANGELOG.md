@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.7 — 2026-12-23
+
+**思考与输出流适配**
+
+- realtime 消费 Capy 的 `reasoning-start`/`reasoning-delta`/`reasoning-end`，把思考内容转成 OpenAI 兼容的 `delta.reasoning_content`，magpie 里能实时看到思考过程，不再只显示「工作中」。
+- `message_user` 支持 `tool-input-start`/`tool-input-delta` 提前解析 `state: "final"` 的文本，并在 `tool-call` 时去重补齐；`tool-input-delta` 的 `input` 也兼容 JSON 字符串。
+- 工具前缀嗅探忽略 `reasoning` 事件，带思考的模型仍能正常识别 magpie 工具调用；非流式响应把思考写入 `message.reasoning_content`。
+
 ## 0.1.6 — 2026-12-23
 
 **自动项目与工作区**

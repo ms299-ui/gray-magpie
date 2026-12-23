@@ -68,6 +68,120 @@ function decodeMessage(data) {
   return "";
 }
 
+function messageUserInput(value) {
+  if (value && typeof value === "object" && !Array.isArray(value))
+    return value;
+  if (typeof value !== "string" || !value.trim())
+    return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function partialStringField(raw, key) {
+  return partialStringFields(raw)[key];
+}
+
+function partialStringFields(raw) {
+  const text = String(raw ?? "").trimStart();
+  const fields = {};
+  if (!text.startsWith("{"))
+    return fields;
+  let pos = 1;
+  const skipWs = () => {
+    while (pos < text.length && /\s/u.test(text[pos]))
+      pos += 1;
+  };
+  const readString = () => {
+    if (text[pos] !== '"')
+      return undefined;
+    pos += 1;
+    let out = "";
+    const escapes = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+    while (pos < text.length) {
+      const ch = text[pos];
+      if (ch === '"') {
+        pos += 1;
+        return out;
+      }
+      if (ch === "\\") {
+        if (pos + 1 >= text.length)
+          return undefined;
+        const esc = text[pos + 1];
+        if (esc in escapes) {
+          out += escapes[esc];
+          pos += 2;
+          continue;
+        }
+        if (esc === "u") {
+          if (pos + 6 > text.length)
+            return undefined;
+          const hex = text.slice(pos + 2, pos + 6);
+          if (!/^[0-9a-fA-F]{4}$/u.test(hex))
+            return undefined;
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          pos += 6;
+          continue;
+        }
+        return undefined;
+      }
+      out += ch;
+      pos += 1;
+    }
+    return undefined;
+  };
+  for (;; ) {
+    skipWs();
+    if (pos >= text.length || text[pos] === "}")
+      break;
+    if (text[pos] !== '"')
+      break;
+    const key = readString();
+    if (key === undefined)
+      break;
+    skipWs();
+    if (text[pos] !== ":")
+      break;
+    pos += 1;
+    skipWs();
+    if (text[pos] === '"') {
+      const value = readString();
+      if (value === undefined)
+        break;
+      fields[key] = value;
+    } else {
+      let depth = 0;
+      while (pos < text.length) {
+        const ch = text[pos];
+        if (ch === '"') {
+          if (readString() === undefined)
+            return fields;
+          continue;
+        }
+        if (ch === "{" || ch === "[")
+          depth += 1;
+        else if (ch === "}" || ch === "]") {
+          if (depth === 0)
+            break;
+          depth -= 1;
+        } else if (ch === "," && depth === 0)
+          break;
+        pos += 1;
+      }
+    }
+    skipWs();
+    if (text[pos] === ",") {
+      pos += 1;
+      continue;
+    }
+    break;
+  }
+  return fields;
+}
+
 export class RealtimeClient {
   WebSocketImpl;
   url;
@@ -119,6 +233,7 @@ export class RealtimeClient {
     let emitted = false;
     let emittedText = "";
     let finalMessageSeen = false;
+    const messageInputs = new Map();
     let settled = false;
     let lastToken = token;
     let connectTimer = null;
@@ -314,6 +429,12 @@ export class RealtimeClient {
       this.unavailableUntil = 0;
       push({ type: "delta", text });
     };
+    const emitReasoning = (text) => {
+      if (!text || finalMessageSeen)
+        return;
+      this.unavailableUntil = 0;
+      push({ type: "reasoning", text });
+    };
     const handleDelta = (delta) => {
       if (!delta || typeof delta !== "object" || Array.isArray(delta))
         return;
@@ -327,9 +448,29 @@ export class RealtimeClient {
           emitDelta(event.text);
           return;
         }
+        if (event.type === "reasoning-delta" && typeof event.text === "string" && event.text) {
+          emitReasoning(event.text);
+          return;
+        }
+        if (event.type === "tool-input-start" && event.name === "message_user") {
+          messageInputs.set(String(event.id ?? ""), "");
+          return;
+        }
+        if (event.type === "tool-input-delta" && (event.name === "message_user" || messageInputs.has(String(event.id ?? "")))) {
+          const id = String(event.id ?? "");
+          const next = `${messageInputs.get(id) ?? ""}${typeof event.text === "string" ? event.text : ""}`;
+          messageInputs.set(id, next);
+          if (partialStringField(next, "state") === "final") {
+            const text = partialStringField(next, "text");
+            if (typeof text === "string" && text)
+              emitFinalText(text);
+          }
+          return;
+        }
         if (event.type === "tool-call" && event.name === "message_user") {
-          const input = event.input;
-          if (input && typeof input === "object" && input.state === "final" && typeof input.text === "string" && input.text) {
+          messageInputs.delete(String(event.id ?? ""));
+          const input = messageUserInput(event.input);
+          if (input && input.state === "final" && typeof input.text === "string" && input.text) {
             emitFinalText(input.text);
             finalMessageSeen = true;
           }

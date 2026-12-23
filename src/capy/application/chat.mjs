@@ -114,7 +114,7 @@ export class ChatUseCase {
             jamId: thread.id,
             signal: run.signal
           })) {
-            if (event.type === "delta") {
+            if (event.type === "delta" || event.type === "reasoning") {
               emitted = true;
               yield event;
               continue;

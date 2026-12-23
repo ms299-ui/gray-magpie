@@ -71,6 +71,8 @@ test("encodeCompletion / encodeModelList / 工具调用响应形状", async () =
   assert.equal(body.object, "chat.completion")
   assert.equal(body.choices[0].message.content, "你好")
   assert.deepEqual(body.usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 })
+  const withReasoning = await encodeCompletion("chatcmpl-1", "m", 123, "你好", { promptTokens: 2, completionTokens: 3 }, "思考").json()
+  assert.equal(withReasoning.choices[0].message.reasoning_content, "思考")
 
   const list = await encodeModelList([{ id: "m", name: "Model" }], "capy").json()
   assert.equal(list.object, "list")
@@ -110,6 +112,23 @@ test("encodeChatStream：首个内容才发 role，结束发 stop + usage + [DON
   assert.equal(chunks[3].choices[0].finish_reason, "stop")
   assert.deepEqual(chunks[4].usage, { prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 })
   assert.deepEqual(chunks[4].choices, [])
+})
+
+test("encodeChatStream：reasoning 事件发 reasoning_content，随后正文仍正常输出", async () => {
+  const meta = { id: "chatcmpl-1", model: "m", created: 123 }
+  const response = encodeChatStream(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "reasoning", text: "一下" },
+    { type: "delta", text: "答案" },
+    { type: "done" },
+  ]), meta, { promptTokens: 2, estimateCompletionTokens: (text) => text.length })
+  const frames = parseSse(await response.text())
+  const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
+  assert.equal(chunks[0].choices[0].delta.role, "assistant")
+  assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
+  assert.equal(chunks[2].choices[0].delta.reasoning_content, "一下")
+  assert.equal(chunks[3].choices[0].delta.content, "答案")
+  assert.equal(chunks[4].choices[0].finish_reason, "stop")
 })
 
 test("encodeChatStream：上游错误发错误帧 + [DONE]，取消时调用 onCancel", async () => {
@@ -197,6 +216,25 @@ test("sniffToolPrefix：文本流直接透传，工具 JSON 流识别为 tool", 
     { type: "done" },
   ]), ["read"])
   assert.equal(invalid.kind, "text")
+
+  const withReasoning = await sniffToolPrefix(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: '{"tool_calls":[{"name":"read","arguments":{"path":"a"}}]}' },
+    { type: "done" },
+  ]), ["read"])
+  assert.equal(withReasoning.kind, "tool")
+  assert.deepEqual(withReasoning.calls, [{ name: "read", arguments: '{"path":"a"}' }])
+
+  const reasoningText = await sniffToolPrefix(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: "答案" },
+    { type: "done" },
+  ]), ["read"])
+  assert.equal(reasoningText.kind, "text")
+  const reasoningEvents = []
+  for await (const event of reasoningText.events) reasoningEvents.push(event)
+  assert.deepEqual(reasoningEvents[0], { type: "reasoning", text: "先想" })
+  assert.deepEqual(reasoningEvents[1], { type: "delta", text: "答案" })
 })
 
 test("collectAttachments：data URL / 裸 base64 上传，SSRF 地址被拒绝", async () => {
@@ -742,7 +780,7 @@ test("ChatUseCase：ask credits 映射额度不足并中断线程", async () => 
   assert.equal(calls.interrupt.length, 0)
 })
 
-test("ChatUseCase：realtime 优先，text-delta 直接产出且不调用公共 SSE", async () => {
+test("ChatUseCase：realtime 优先，reasoning 与 text-delta 直接产出且不调用公共 SSE", async () => {
   const calls = { realtime: [], public: 0, interrupt: 0 }
   const session = {
     accountId: "tester@example.com",
@@ -769,6 +807,7 @@ test("ChatUseCase：realtime 优先，text-delta 直接产出且不调用公共 
   const realtime = {
     async* stream(options) {
       calls.realtime.push(options)
+      yield { type: "reasoning", text: "想" }
       yield { type: "delta", text: "你" }
       yield { type: "delta", text: "好" }
       yield { type: "done" }
@@ -786,6 +825,7 @@ test("ChatUseCase：realtime 优先，text-delta 直接产出且不调用公共 
     events.push(event)
   }
   assert.deepEqual(events, [
+    { type: "reasoning", text: "想" },
     { type: "delta", text: "你" },
     { type: "delta", text: "好" },
     { type: "done" },

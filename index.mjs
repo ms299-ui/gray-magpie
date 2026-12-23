@@ -214,14 +214,16 @@ function loginErrorText(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function textOf(events) {
+async function collectOutput(events) {
   let text = ""
+  let reasoning = ""
   for await (const event of events) {
     if (event.type === "delta") text += event.text
+    else if (event.type === "reasoning") reasoning += event.text
     else if (event.type === "final" && !text) text = event.text
     else if (event.type === "error") throw event.error
   }
-  return text
+  return { text, reasoning }
 }
 
 export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
@@ -616,11 +618,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                       estimateCompletionTokens: estimateTokens,
                     }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
                   }
-                  const text = await textOf(sniffed.events)
-                  return encodeCompletion(meta.id, meta.model, meta.created, text, {
+                  const output = await collectOutput(sniffed.events)
+                  return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
                     promptTokens,
-                    completionTokens: estimateTokens(text),
-                  })
+                    completionTokens: estimateTokens(output.text),
+                  }, output.reasoning)
                 }
 
                 if (requestBody.stream) {
@@ -629,11 +631,11 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                     estimateCompletionTokens: estimateTokens,
                   }, () => { if (activeThreadId) void chat.cancel(session, activeThreadId) })
                 }
-                const text = await textOf(events)
-                return encodeCompletion(meta.id, meta.model, meta.created, text, {
+                const output = await collectOutput(events)
+                return encodeCompletion(meta.id, meta.model, meta.created, output.text, {
                   promptTokens,
-                  completionTokens: estimateTokens(text),
-                })
+                  completionTokens: estimateTokens(output.text),
+                }, output.reasoning)
               } finally {
                 signal?.removeEventListener("abort", onAbort)
               }

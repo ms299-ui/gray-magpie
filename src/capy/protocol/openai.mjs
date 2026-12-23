@@ -128,6 +128,9 @@ function encodeChunk(meta, delta, finishReason = null) {
 function encodeContentDelta(meta, text) {
   return encodeChunk(meta, { content: text });
 }
+function encodeReasoningDelta(meta, text) {
+  return encodeChunk(meta, { reasoning_content: text });
+}
 function usageOf(usage) {
   const promptTokens = Math.max(0, usage?.promptTokens ?? 0);
   const completionTokens = Math.max(0, usage?.completionTokens ?? 0);
@@ -191,7 +194,7 @@ export function encodeToolCallStream(meta, calls, usage) {
     }
   });
 }
-export function encodeCompletion(id, model, created, text, usage) {
+export function encodeCompletion(id, model, created, text, usage, reasoning = "") {
   return new Response(JSON.stringify({
     id,
     object: "chat.completion",
@@ -199,7 +202,11 @@ export function encodeCompletion(id, model, created, text, usage) {
     model,
     choices: [{
       index: 0,
-      message: { role: "assistant", content: text },
+      message: {
+        role: "assistant",
+        content: text,
+        ...reasoning ? { reasoning_content: reasoning } : {}
+      },
       finish_reason: "stop"
     }],
     usage: usageOf(usage)
@@ -299,6 +306,11 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           return;
         }
         const event = step.value;
+        if (event.type === "reasoning") {
+          sendRole();
+          push(encodeReasoningDelta(meta, event.text));
+          return;
+        }
         if (event.type === "delta") {
           sendRole();
           emitted = true;

@@ -79,6 +79,46 @@ test("RealtimeClient：连接 realtime、auth + subscribe、text-delta 与 run-e
   assert.equal((await iterator.next()).done, true)
 })
 
+test("RealtimeClient：reasoning-delta 产出思考事件，message_user tool-input-delta 可提前补齐最终文本", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "reasoning-start", id: "r1" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "reasoning-delta", id: "r1", text: "先看" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "reasoning-delta", id: "r1", text: "日志" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "reasoning-end", id: "r1" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-start", id: "c1", name: "message_user" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-delta", id: "c1", name: "message_user", text: '{"state":"final","text":"结' } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-delta", id: "c1", name: "message_user", text: '论"}' } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-call", id: "c1", name: "message_user", input: { state: "final", text: "结论" } } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  assert.deepEqual(await first, { value: { type: "reasoning", text: "先看" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "reasoning", text: "日志" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "delta", text: "结论" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+})
+
+test("RealtimeClient：message_user working 文本里出现 state:final 字样不会被误判为最终回答", async () => {
+  FakeWebSocket.instances = []
+  const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })
+  const iterator = client.stream({ token: "jwt", jamId: "jam_1" })
+  const first = iterator.next()
+  const ws = FakeWebSocket.instances[0]
+  ws.open()
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-start", id: "c1", name: "message_user" } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-input-delta", id: "c1", name: "message_user", text: '{"state":"working","text":"里面写着 \\"state\\":\\"final\\""}' } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "tool-call", id: "c1", name: "message_user", input: { state: "working", text: "里面写着 \"state\":\"final\"" } } }))
+  ws.message(delta("jam_1", { type: "llm-event", event: { type: "text-delta", id: "t1", text: "真正答案" } }))
+  ws.message(delta("jam_1", { type: "run-end", status: "done" }))
+  assert.deepEqual(await first, { value: { type: "delta", text: "真正答案" }, done: false })
+  assert.deepEqual(await iterator.next(), { value: { type: "done" }, done: false })
+  assert.equal((await iterator.next()).done, true)
+})
+
 test("RealtimeClient：message_user final 补齐文本且不与 text-delta 重复", async () => {
   FakeWebSocket.instances = []
   const client = new RealtimeClient({ WebSocketImpl: FakeWebSocket, settleMs: 5 })

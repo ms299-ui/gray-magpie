@@ -181,7 +181,7 @@
 - 端点：`wss://realtime-production.cloud.capy.ai/realtime`；握手头 `origin: capy://app` 与桌面端 UA。
 - 连接打开后依次发送 `{ "type": "auth", "token": "<session JWT>" }` 与 `{ "type": "subscribe", "scopes": ["jam:<jamId>"], "jamOnlyTables": ["ledger", "machine", "machine_backing", "mobile_session"] }`。
 - 消费 `subscribed`、`delta`（按 `jamId` 过滤）与 `error`：
-  - `delta.type === "llm-event"`：`event.type === "text-delta"` 产出文本；`tool-call` 的 `message_user` 且 `input.state === "final"` 时用 `input.text` 补齐最终回答（与已产出的 `text-delta` 去重）；`provider-error` 映射为 `CapyError` 并结束。
+  - `delta.type === "llm-event"`：`event.type === "text-delta"` 产出正文；`reasoning-delta` 产出思考（OpenAI 流里写成 `delta.reasoning_content`）；`message_user` 的 `tool-input-delta` 在 `state: "final"` 出现后提前补齐文本，`tool-call` 再用 `input.text` 去重补齐（`input` 兼容对象或 JSON 字符串）；`provider-error` 映射为 `CapyError` 并结束。
   - `delta.type === "run-end"`：`done`/`idle` 正常结束；`failed` 触发 `jamFailure` 读取线程详情与事件。
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
