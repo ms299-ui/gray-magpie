@@ -37,7 +37,9 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：165 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- `npm view magpie-capy-desktop@0.2.0 version`：待 tag 触发 `release.yml` 后验证（由 npm Trusted Publishing 自动发布）；
+- `npm view magpie-capy-desktop@0.2.0 version`：`0.2.0`（dist.shasum `ff805d2b963848404b473b332432b66a633d3c85`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
+- GitHub Release `v0.2.0` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.0；
+- `node scripts/check-maintenance.mjs`：7 通过 / 1 警告（历史模板 tag 缺 CHANGELOG 节）/ 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
 - 工作区：`createJam` 支持项目端点与 `device.workspace`（`linked`/`worktree`），无头设备配置 `linked` 工作区时上报并在该目录执行机器工具；
