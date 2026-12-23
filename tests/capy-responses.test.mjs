@@ -160,6 +160,28 @@ test("encodeResponsesStream：reasoning + text 事件序列完整", async () => 
   assert.equal(sse.every((item, index) => item.data.sequence_number === index), true);
 });
 
+test("encodeResponsesStream：reasoning 后 tool 事件输出 function_call 并完成", async () => {
+  async function* events() {
+    yield { type: "reasoning", text: "think" };
+    yield { type: "tool", calls: [{ name: "read", arguments: '{"path":"a"}' }] };
+  }
+  const response = encodeResponsesStream(events(), { id: "resp_tool_stream", model: "m", created: 1 }, {
+    promptTokens: 2,
+    estimateCompletionTokens: (text) => text.length,
+  });
+  const sse = await readSse(response);
+  const names = sse.map((item) => item.event);
+  assert.ok(names.includes("response.reasoning_summary_text.delta"));
+  assert.ok(names.includes("response.function_call_arguments.delta"));
+  assert.ok(names.includes("response.function_call_arguments.done"));
+  assert.equal(names.at(-1), "response.completed");
+  const completed = sse.at(-1).data.response;
+  assert.deepEqual(completed.output.map((item) => item.type), ["reasoning", "function_call"]);
+  assert.equal(completed.output[1].name, "read");
+  assert.equal(completed.output[1].arguments, '{"path":"a"}');
+  assert.equal(sse.every((item, index) => item.data.sequence_number === index), true);
+});
+
 test("encodeResponsesStream：final 兜底、空输出与错误事件", async () => {
   async function* finalOnly() {
     yield { type: "final", text: "hi" };

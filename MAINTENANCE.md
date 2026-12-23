@@ -8,7 +8,7 @@
 |---|---|
 | 仓库 | `wengchengjian/magpie-capy-desktop` |
 | npm 包名 | `magpie-capy-desktop` |
-| 当前版本 | `0.2.4` |
+| 当前版本 | `0.2.5` |
 | provider id | `capy` |
 | 显示名 | `Capy Desktop 助手` |
 | 定位 | Capy AI 的 magpie provider 插件：桌面端 0.13.1 协议对齐、无头设备隧道、三种登录、原生 SSE、OpenAI Responses API、会话线程复用（含子代理隔离、按账号持久化）、图片/PDF 附件 |
@@ -17,19 +17,19 @@
 
 ```text
 分支        main（已提交并推送）
-版本        0.2.4
+版本        0.2.5
 协议来源    baiz329/magpie-capy-server（MIT）转写 + Capy 桌面端 0.13.1 逆向对齐
 ```
 
 | 资产 | 数量 |
 |---|---:|
 | `src/` 模块 | 32 个（另有 `src/capy/**` 47 个协议实现） |
-| `tests/` | 42 个 / 538 条（`node --test` 全过） |
+| `tests/` | 42 个 / 551 条（`node --test` 全过） |
 | `docs/internals.md` | 逆向结论、协议字段、安全边界 |
 
-已验证（0.2.4）：
+已验证（0.2.5）：
 
-- `node --test`：538 通过 / 0 失败（42 个测试文件）；
+- `node --test`：551 通过 / 0 失败（42 个测试文件）；
 - `node scripts/check.mjs`：45 通过 / 0 警告 / 0 失败；
 - `node scripts/check-error-codes.mjs .`：0 失败；
 - `node scripts/check-ua.mjs .`：0 失败 / 0 警告；
@@ -37,8 +37,8 @@
 - `node scripts/privacy-scan.mjs`：PASS（0 处）；
 - `node scripts/score.mjs`：身份门通过，自动分 65/65；
 - `npm pack --dry-run`：167 个文件，`docs/internals.md` 与 `src/capy/**` 均在包内；
-- npm 发布：`magpie-capy-desktop@0.2.3` 已发布（dist.shasum `83e4ead062ec69038181d9a9f9b1836c83c284fe`；`latest` 已指向 `0.2.3`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
-- GitHub Release `v0.2.3` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.3；
+- npm 发布：`magpie-capy-desktop@0.2.4` 已发布（dist.shasum `78b1019efc8aa508ed1a116847358c7efc9a2bad`；`latest` 已指向 `0.2.4`；由 `release.yml` 通过 npm Trusted Publishing 自动发布）；
+- GitHub Release `v0.2.4` 已创建：https://github.com/wengchengjian/magpie-capy-desktop/releases/tag/v0.2.4；
 - `node scripts/check-maintenance.mjs`：8 通过 / 0 警告 / 0 失败；
 - 真实联调：本机导入登录、`refresh`、live models（75 条）、`loader /models`、usage 窗口、非流式与流式对话（realtime 优先 + 公共 SSE 回退）均通过；
 - 性能实测：后台预热后首次对话 `device.ensure` 从约 5~7 秒降到 0ms；`createJam` 返回 `ask` 时跳过 `getJam`；realtime `message_user` final 可直接补齐最终文本；
@@ -50,6 +50,7 @@
 - 线程复用：lead/子代理/嵌套子代理 key 隔离、前缀不匹配回退、`sendMessage` 404 回退、中途带附件复用并发送 `files`、`previous_response_id` 复用、realtime 失败不回退公共 SSE 均通过单测；
 - 0.2.3 新增能力（附件复用、`waitForIdle` 失败/等待顺序修复、`previous_response_id` 占用/失效错误、realtime 不可用禁用复用、会话头/body 会话键扩展）通过离线单测与路由测试；真实 Capy 账号端到端联调未在本轮重跑。
 - 0.2.4：机器工具默认改为 `full`（默认启用 `bash` 等全部特性）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部禁用；离线单测通过。
+- 0.2.5：流式首字延迟与输出清洗——带工具嗅探时 `reasoning` 立即产出、非工具 JSON 文本立即透传、工具调用在 reasoning 后以 `tool` 事件进入同一 SSE 流；清洗正文后的 `message_user` 工具桥信封（正文已输出则丢弃，只有信封则还原 `state: "final"` 文本）；工具提示词禁止把 `message_user` 放进 JSON 信封；新建线程时 realtime 连接与 `getJam` 并行；登录/模型列表时后台预热模型目录；SSE 带 `x-accel-buffering: no` 与 `no-transform`；机器工具拒绝消息带当前模式、允许工具列表与「不要重试」提示。
 - 思考流：用真实账号只读连接 realtime 验证运行中的线程会持续发送 `reasoning-delta`，插件已转成 `reasoning_content`；`message_user` 的 `tool-input-delta` 与 `tool-call` 去重补齐最终文本。
 
 ## 三、下一步

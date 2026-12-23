@@ -43,7 +43,7 @@ import { ConversationRegistry } from "./src/capy/application/conversation.mjs"
 import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
-import { sniffToolPrefix } from "./src/capy/application/tool-sniff.mjs"
+import { sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "./src/capy/application/tool-sniff.mjs"
 import { PromptToolBridge } from "./src/capy/application/tools.mjs"
 import { UsageUseCase, withDeviceWindow } from "./src/capy/application/usage.mjs"
 import { accountKey } from "./src/capy/domain/account.mjs"
@@ -373,7 +373,9 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   }
 
   function prewarm(session) {
-    if (!prewarmDevice || deviceIdOverride || prewarmAbort.signal.aborted) return
+    if (prewarmAbort.signal.aborted) return
+    void catalog.load(session.accessToken, prewarmAbort.signal).catch(() => {})
+    if (!prewarmDevice || deviceIdOverride) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
     void (async () => {
       const jwt = await chat.sessionJwt(session, prewarmAbort.signal)
@@ -663,10 +665,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   onVariantFallback: () => { minimalGate.markUnsupported(key) },
                   ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
                 }
-                const events = chat.stream(session, {
+                const events = sanitizeMessageUserStream(chat.stream(session, {
                   ...requestBody,
                   messages: prepared.messages,
-                }, run)
+                }, run))
                 const meta = {
                   id: isResponses ? responseId : `chatcmpl-${ids.ulid()}`,
                   model: modelId,
@@ -710,6 +712,10 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   }, output.reasoning)
                 }
                 if (wantsTools) {
+                  if (requestBody.stream) {
+                    const streamEvents = sniffToolStream(events, allowedNames, undefined, () => { run.toolCallDetected = true })
+                    return await encodeText(streamEvents)
+                  }
                   const sniffed = await sniffToolPrefix(events, allowedNames, undefined, () => { run.toolCallDetected = true })
                   if (sniffed.kind === "tool") {
                     const calls = sniffed.calls.map((call) => ({

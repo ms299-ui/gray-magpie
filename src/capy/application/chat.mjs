@@ -322,22 +322,45 @@ export class ChatUseCase {
       throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
     }
     run.onThread?.(thread);
+    let detailPromise = null;
     if (!reused) {
       const createBlocked = askError(thread);
       if (createBlocked)
         throw createBlocked;
       if (thread.ask === undefined) {
-        let detail;
-        try {
-          detail = await this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId);
-        } catch (error) {
-          if (isAccountSuspended(error))
-            this.options.device.noteSuspended?.(session);
-          throw error;
-        }
-        const blocked = askError(detail);
-        if (blocked)
-          throw blocked;
+        detailPromise = this.options.app.getJam(jwt, session.orgId, thread.id, run.signal, session.clientId)
+          .catch((error) => {
+            if (isAccountSuspended(error))
+              this.options.device.noteSuspended?.(session);
+            throw error;
+          });
+      }
+    }
+    const realtime = this.options.realtime;
+    let realtimeIterator = null;
+    let realtimeFirst = null;
+    if (realtime) {
+      realtimeIterator = realtime.stream({
+        token: jwt,
+        refreshToken: () => this.sessionJwt(session, run.signal),
+        jamId: thread.id,
+        signal: run.signal
+      })[Symbol.asyncIterator]();
+      realtimeFirst = realtimeIterator.next();
+      realtimeFirst.catch(() => {});
+    }
+    if (detailPromise) {
+      let detail;
+      try {
+        detail = await detailPromise;
+      } catch (error) {
+        await realtimeIterator?.return?.();
+        throw error;
+      }
+      const blocked = askError(detail);
+      if (blocked) {
+        await realtimeIterator?.return?.();
+        throw blocked;
       }
     }
     let finalized = false;
@@ -393,16 +416,26 @@ export class ChatUseCase {
     };
     let completedNormally = false;
     try {
-      const realtime = this.options.realtime;
       if (realtime) {
         let emitted = false;
         try {
-          for await (const event of realtime.stream({
-            token: jwt,
-            refreshToken: () => this.sessionJwt(session, run.signal),
-            jamId: thread.id,
-            signal: run.signal
-          })) {
+          const events = (async function* () {
+            try {
+              const step = await realtimeFirst;
+              if (step.done)
+                return;
+              yield step.value;
+              for (;; ) {
+                const next = await realtimeIterator.next();
+                if (next.done)
+                  return;
+                yield next.value;
+              }
+            } finally {
+              await realtimeIterator.return?.();
+            }
+          })();
+          for await (const event of events) {
             if (event.type === "delta" || event.type === "reasoning") {
               emitted = true;
               yield event;

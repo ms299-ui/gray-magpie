@@ -172,8 +172,8 @@
 - `installId` 为 `inst_` + 32 位十六进制 UUID（桌面端 `inst_${randomUUID().replaceAll("-", "")}`），随设备凭据持久化；旧状态文件缺失时生成并回写。
 - `hardware` 使用本机 CPU 型号、核心数、内存、OS 名称/版本；Windows 下在连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射桌面端字段：`formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`）；探测失败或非 Windows 回退 Node 基础字段，无效值省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 桌面端因 drive 仅支持 Linux 而省略，本插件同样省略；`trust` 在生产版无 pin 时省略。
 - 设备 token 在 Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
-- 机器工具：默认 `full`（文件类 `worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write` 加 `bash`）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。
-- 工具桥：Capy `createJam` 没有原生 `tools` 字段；插件把请求里的 `tools` 定义拼进提示词，明确要求模型只使用这些工具、不调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。Capy 内置工具由 Capy 服务端定义，插件无法从 API 禁用；可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性。
+- 机器工具：默认 `full`（文件类 `worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write` 加 `bash`）；`MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。拒绝消息会带上当前模式与允许的文件工具列表，并明确要求模型不要重试（`files` 下 `bash` 返回「不要重试 bash；请改用文件工具，或告知用户设置 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启」），避免模型反复重试被禁用的工具。
+- 工具桥：Capy `createJam` 没有原生 `tools` 字段；插件把请求里的 `tools` 定义拼进提示词，明确要求模型只使用这些工具、不调用 Capy 内置工具（`execute`/`read`/`write`/`edit`/`bash` 等），需要工具时返回 `{"tool_calls":[...]}`；插件解析后转成 OpenAI `tool_calls` 交给 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。提示词明确禁止把 `message_user` 放进该 JSON 信封（`message_user` 是 Capy 原生工具，应原生调用）；流式路径在嗅探前会清洗正文后的 `message_user` 信封：若正文已输出则丢弃信封，若只有信封则还原其中的 `state: "final"` 文本，避免 JSON 混进最终回答。Capy 内置工具由 Capy 服务端定义，插件无法从 API 禁用；可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 或 `MAGPIE_CAPY_MACHINE_TOOLS=off` 降低其可用性。
 - 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置或镜像了 linked 工作区时，`worktree_ensure` 按请求 root 精确匹配 linked 根目录（或 linked 根目录内、且不在 worktree base 内的路径），否则仍按 worktree base 处理；`ChatUseCase` 在 `createJam` 前按 jam id 绑定 linked 根目录，机器工具优先使用该 jam 的根目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
 - 账号暂停：隧道连接失败时先探测 `GET /app/me`（5 秒超时）；若返回 403 且 `_tag` 为 `capy/AccountSuspended`，关闭现有设备、不重新配对，并按账号退避 60 秒；退避期内直接返回暂停错误，不再发起隧道或配对请求。`createJam`/`getJam` 返回暂停时也会触发同一退避，且 `promptVariant` 回退不会对暂停账号重复请求。
 
@@ -187,6 +187,7 @@
   - `delta.type === "turn-end"`：`settled` 在 `settleMs`（默认 1500ms）后结束；`aborted` 报错。
 - 心跳：15 秒 `ping`，10 秒内未收到 `pong` 判定不可用；JWT 过期前 5 秒通过 `refreshToken` 续期并重发 `auth`。
 - 回退：realtime 在产出文本前失败（连接失败、认证失败、提前关闭、心跳超时）或未产出文本就 `done` 时回退公共 API SSE；已产出文本后断开直接报错并中断线程，不重复输出。连接失败后退避 60 秒。
+- 流式与首字延迟：带工具嗅探时 `reasoning` 事件立即产出，不再等正文或工具判定；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；工具调用在 reasoning 之后以 `tool` 事件进入同一 SSE 流（Chat Completions 发 `tool_calls`，Responses 发 `function_call` 输出项）。SSE 响应带 `cache-control: no-cache, no-transform` 与 `x-accel-buffering: no`。新建线程时 realtime 连接与 `getJam` 检查并行启动；登录/模型列表时后台预热模型目录。
 - 开关：`MAGPIE_CAPY_REALTIME=0` 或构造参数 `realtime: false` 可关闭 realtime，直接走公共 SSE。
 
 ## 4.2 Responses API 与线程复用
@@ -197,7 +198,7 @@
 - 请求解析：`input` 支持字符串或数组；数组项支持 `message`（`user`/`assistant`/`system`/`developer`/`tool`）、`function_call`、`function_call_output`，忽略 `reasoning` 与 `item_reference`；`instructions` 作为 system 消息；`input_text`/`output_text`/`input_image`/`input_file` 转成内部 content parts；`function` 工具支持 `{ type: "function", name, description, parameters }` 与 `{ type: "function", function: {...} }` 两种形状；`tool_choice` 支持字符串与 `{ type: "function", name }`。
 - 会话键：`conversation`（字符串或 `{ id }`）、`metadata.conversation_id`/`conversationId`/`session_id`/`sessionId`、`prompt_cache_key` 与 magpie 会话头共同决定线程复用键。
 - 非流式：返回 `{ id, object: "response", created_at, status: "completed", model, output, usage }`；`output` 可包含 `reasoning`、`message` 与 `function_call` 项；`usage` 使用 `input_tokens`/`output_tokens`/`total_tokens` 与 `output_tokens_details.reasoning_tokens`。
-- 流式：按顺序发送 `response.created`、`response.output_item.added`、`response.reasoning_summary_part.added`、`response.reasoning_summary_text.delta`、`response.content_part.added`、`response.output_text.delta`、`response.output_text.done`、`response.content_part.done`、`response.output_item.done`、`response.completed`；工具调用发送 `response.function_call_arguments.delta`/`done`；错误发送 `error` 与 `response.failed`。每个事件带递增 `sequence_number`。
+- 流式：按顺序发送 `response.created`、`response.output_item.added`、`response.reasoning_summary_part.added`、`response.reasoning_summary_text.delta`、`response.content_part.added`、`response.output_text.delta`、`response.output_text.done`、`response.content_part.done`、`response.output_item.done`、`response.completed`；工具调用可在 reasoning 之后发送 `response.function_call_arguments.delta`/`done` 与 `response.output_item.done`，`response.completed.output` 同时包含 `reasoning` 与 `function_call` 项；错误发送 `error` 与 `response.failed`。每个事件带递增 `sequence_number`。
 - `previous_response_id`：映射到 `response_id -> 线程条目`，按账号/组织范围校验；未知、过期或跨账号返回 400 `invalid_request`；`store: false` 不保存映射。新响应 id 在线程成功完成后绑定，失败不绑定。映射默认按账号持久化到状态目录（`threads-<account>.json`），插件重启后仍可续聊；`MAGPIE_CAPY_THREAD_PERSIST=0` 可关闭。带图片/文件时仍复用原线程，上传后的 `files` 随 `sendMessage` 发送；线程忙时返回 503 `upstream_unavailable`（可重试），线程失效/失败时返回 400 `invalid_request` 并提示重发完整对话历史，不静默新建线程。
 
 ### 线程复用

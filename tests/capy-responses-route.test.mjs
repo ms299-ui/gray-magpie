@@ -158,6 +158,46 @@ test("/responses：工具调用返回 function_call 输出项", async () => {
   });
 });
 
+test("/responses：stream=true 工具调用返回 function_call 事件", async () => {
+  const toolText = JSON.stringify({ tool_calls: [{ name: "weather", arguments: { city: "x" } }] });
+  const { fetchImpl } = makeFetch({ assistantText: toolText });
+  await withPlugin(fetchImpl, async (loader) => {
+    const response = await loader.fetch("https://api.capy.ai/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "anthropic/claude-fable-5",
+        input: "weather?",
+        stream: true,
+        tools: [{ type: "function", name: "weather", parameters: { type: "object" } }],
+      }),
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /event: response\.function_call_arguments\.delta/u);
+    assert.match(text, /event: response\.completed/u);
+    assert.match(text, /"type":"function_call"/u);
+    assert.match(text, /"name":"weather"/u);
+  });
+});
+
+test("/responses：正文后的 message_user 信封不会出现在输出里", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案" } }] });
+  const { fetchImpl } = makeFetch({ assistantText: `答案${envelope}` });
+  await withPlugin(fetchImpl, async (loader) => {
+    const response = await loader.fetch("https://api.capy.ai/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "anthropic/claude-fable-5", input: "hi", stream: true }),
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.match(text, /答案/u);
+    assert.doesNotMatch(text, /tool_calls/u);
+    assert.doesNotMatch(text, /message_user/u);
+  });
+});
+
 test("/responses：未知 previous_response_id 返回 400 invalid_request", async () => {
   const { fetchImpl } = makeFetch();
   await withPlugin(fetchImpl, async (loader) => {
