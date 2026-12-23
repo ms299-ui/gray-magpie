@@ -38,6 +38,7 @@ import { collectAttachments } from "./src/capy/application/attachments.mjs"
 import { DeviceUseCase } from "./src/capy/application/device.mjs"
 import { CatalogUseCase } from "./src/capy/application/catalog.mjs"
 import { ChatUseCase } from "./src/capy/application/chat.mjs"
+import { WorkspaceResolver } from "./src/capy/application/workspace-target.mjs"
 import { MinimalVariantGate } from "./src/capy/application/minimal-gate.mjs"
 import { LoginUseCase } from "./src/capy/application/login.mjs"
 import { sniffToolPrefix } from "./src/capy/application/tool-sniff.mjs"
@@ -172,6 +173,42 @@ async function readJsonBody(input, init) {
   return JSON.parse(text)
 }
 
+function requestHeader(input, init, name) {
+  const wanted = name.toLowerCase()
+  const fromInit = init?.headers
+  if (fromInit instanceof Headers) {
+    const value = fromInit.get(name)
+    if (value) return value
+  } else if (Array.isArray(fromInit)) {
+    for (const pair of fromInit) {
+      if (Array.isArray(pair) && String(pair[0]).toLowerCase() === wanted && pair[1] !== undefined && pair[1] !== null)
+        return String(pair[1])
+    }
+  } else if (fromInit && typeof fromInit === "object") {
+    for (const [key, value] of Object.entries(fromInit)) {
+      if (key.toLowerCase() === wanted && value !== undefined && value !== null)
+        return String(value)
+    }
+  }
+  if (input instanceof Request)
+    return input.headers.get(name) ?? ""
+  return ""
+}
+
+function decodeHeaderPath(value) {
+  if (!value) return ""
+  let decoded = value
+  try {
+    decoded = decodeURIComponent(value)
+  } catch {}
+  if (process.platform === "win32") {
+    const match = /^\/mnt\/([a-zA-Z])\/(.*)$/u.exec(decoded)
+    if (match)
+      return `${match[1].toUpperCase()}:\\${match[2].replaceAll("/", "\\")}`
+  }
+  return decoded
+}
+
 function loginErrorText(error) {
   if (error instanceof CapyError) return error.message
   return error instanceof Error ? error.message : String(error)
@@ -245,6 +282,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   })
   const usage = new UsageUseCase({ publicApi, cache })
   const tools = new PromptToolBridge()
+  const workspaceResolver = new WorkspaceResolver({ app, clock })
   const chat = new ChatUseCase({
     app,
     publicApi,
@@ -257,6 +295,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     projectId,
     deviceId: deviceIdOverride,
     workspace,
+    workspaceResolver,
   })
   const initialModels = staticModels(providerId, toolsEnabled)
 
@@ -273,10 +312,15 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   function prewarm(session) {
     if (!prewarmDevice || deviceIdOverride || prewarmAbort.signal.aborted) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
+    void (async () => {
+      const jwt = await chat.sessionJwt(session, prewarmAbort.signal)
+      await workspaceResolver.load(session, jwt, prewarmAbort.signal)
+    })().catch(() => {})
   }
 
   async function complete(credential) {
     const session = await login.complete(credential)
+    workspaceResolver.clear()
     prewarm(session)
     return authRecordOf(session)
   }
@@ -431,6 +475,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
             if (clerkValid) {
               try {
                 await publicApi.listModels(session.accessToken)
+                workspaceResolver.clear()
                 prewarm(session)
                 return authRefreshOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
               } catch (error) {
@@ -483,6 +528,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
             const method = String(init.method ?? request?.method ?? "GET").toUpperCase()
             const route = url.split("?")[0] ?? ""
             const signal = init.signal ?? request?.signal ?? undefined
+            const workDir = decodeHeaderPath(requestHeader(input, init, "x-magpie-work-dir"))
 
             try {
               if (method === "GET" && /\/models$/u.test(route)) {
@@ -538,6 +584,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
                   modelId,
                   ...(reasoningMode ? { reasoningMode } : {}),
                   ...(files.length > 0 ? { files } : {}),
+                  ...(workDir ? { workDir } : {}),
                   onThread: (thread) => { activeThreadId = thread.id },
                   onVariantFallback: () => { minimalGate.markUnsupported(key) },
                   ...(configuredVariant === "minimal" && !minimalGate.isUnsupported(key) ? { promptVariant: "minimal" } : {}),
@@ -681,4 +728,6 @@ export const _internal = {
   CapyError,
   isAuthError,
   encodeErrorResponse,
+  requestHeader,
+  decodeHeaderPath,
 }

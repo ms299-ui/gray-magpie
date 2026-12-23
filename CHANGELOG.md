@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.1.6 — 2026-12-23
+
+**自动项目与工作区**
+
+- 未设置固定环境变量时，按 magpie 请求头 `x-magpie-work-dir` 自动匹配 Capy 项目与设备工作区：读取 `/projects` 与 `/devices`，用最长目录前缀匹配本机已链接的文件夹，再按仓库（或项目名）匹配项目，优先选择已连接的本机桌面端设备并发送 `linked` 工作区；匹配不到时退回无项目线程。
+- 无头设备连接前会镜像其他设备上、且本机真实存在的 linked 工作区，支持多个 linked 根目录；`worktree_ensure` 按请求 root 匹配，`createJam` 前按 jam id 绑定工作区根目录，机器工具不再被钉死在空 worktree。
+- 固定 `MAGPIE_CAPY_PROJECT_ID`/`MAGPIE_CAPY_WORKSPACE`/`MAGPIE_CAPY_DEVICE_ID` 仍可覆盖自动模式；登录/刷新/模型列表时后台预热项目与设备工作区缓存。
+
 ## 0.1.5 — 2026-12-23
 
 **项目与设备工作区**

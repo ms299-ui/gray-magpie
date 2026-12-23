@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 一个 bin，两个子命令 —— 这样 `npx github:...#tag check .` 能直接跑。
 //
-//   npx --yes github:wengchengjian/magpie-capy-desktop#v0.1.5 check .
+//   npx --yes github:wengchengjian/magpie-capy-desktop#v0.1.6 check .
 //   npx --yes github:MYCF711/magpie-plugin-scaffold create --dir ... --provider ... --name ...
 //
 // npm 的 npx 在一个包有多个 bin 时无法判断该跑哪个；所以对外只暴露 `magpie-plugin`。
@@ -26,7 +26,7 @@ function usage(stream = process.stdout) {
       "  create --dir <目录> --provider <id> --name <显示名>   从模板生成新插件",
       "",
       "示例：",
-      "  npx --yes github:wengchengjian/magpie-capy-desktop#v0.1.5 check .",
+      "  npx --yes github:wengchengjian/magpie-capy-desktop#v0.1.6 check .",
       '  npx --yes github:MYCF711/magpie-plugin-scaffold create --dir my-provider --provider huawei --name "华为云 HUAWEI"',
       "",
     ].join("\n"),

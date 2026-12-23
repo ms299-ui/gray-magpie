@@ -21,6 +21,20 @@ import { usage, usageWindow } from "../src/quota.mjs"
 
 const { CapyAuthPlugin } = entry
 
+test("requestHeader/decodeHeaderPath：读取并解码 x-magpie-work-dir", () => {
+  const encoded = encodeURIComponent("F:\\project\\tlbb-rewrite")
+  assert.equal(
+    _internal.requestHeader(new Request("http://example.test", { headers: { "x-magpie-work-dir": encoded } }), {}, "x-magpie-work-dir"),
+    encoded,
+  )
+  assert.equal(
+    _internal.requestHeader("http://example.test", { headers: { "X-Magpie-Work-Dir": encoded } }, "x-magpie-work-dir"),
+    encoded,
+  )
+  assert.equal(_internal.decodeHeaderPath(encoded), "F:\\project\\tlbb-rewrite")
+  assert.equal(_internal.decodeHeaderPath(""), "")
+})
+
 test("入口只导出一个函数（插件工厂）", () => {
   const functions = Object.entries(entry)
     .filter(([, value]) => typeof value === "function")

@@ -19,6 +19,7 @@ import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs"
 import { collectAttachments } from "../src/capy/application/attachments.mjs"
 import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
+import { WorkspaceResolver } from "../src/capy/application/workspace-target.mjs"
 import { buildUsage, withDeviceWindow } from "../src/capy/application/usage.mjs"
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../src/capy/domain/errors.mjs"
 import { RealtimeUnavailableError } from "../src/capy/adapters/capy/realtime-client.mjs"
@@ -421,6 +422,168 @@ test("ChatUseCase：projectId/workspace 透传到 createJam，deviceId 覆盖时
   assert.equal(created.input.projectId, "project_01MADSW7BBTF8NY4PHA0K86SFE")
   assert.equal(created.input.deviceId, "device_desktop")
   assert.deepEqual(created.input.workspace, { kind: "linked", root: "F:\\project\\tlbb-rewrite" })
+})
+
+test("WorkspaceResolver：按 workDir 匹配项目与设备工作区，优先已连接的外部设备并缓存", async () => {
+  let projectCalls = 0
+  let deviceCalls = 0
+  const app = {
+    async listProjects() {
+      projectCalls += 1
+      return [{ id: "project_tlbb", name: "tlbb-rewrite", code: "TLBB", repos: ["wengchengjian/tlbb-rewrite"] }]
+    },
+    async listDeviceWorkspaces() {
+      deviceCalls += 1
+      return [
+        { id: "device_headless", connected: true, workspaces: [{ root: "F:\\project\\tlbb-rewrite", repos: ["wengchengjian/tlbb-rewrite"] }] },
+        { id: "device_desktop", connected: true, workspaces: [{ root: "F:\\project\\tlbb-rewrite", repos: ["wengchengjian/tlbb-rewrite"] }] },
+      ]
+    },
+  }
+  const resolver = new WorkspaceResolver({ app, clock: { now: () => 1000 } })
+  const session = { uid: "user_1", orgId: "org_1", clientId: "0123456789abcdef0123456789abcdef" }
+  const target = await resolver.resolve(session, "jwt", "F:\\project\\tlbb-rewrite\\src", undefined, { headlessDeviceId: "device_headless" })
+  assert.deepEqual(target, {
+    projectId: "project_tlbb",
+    deviceId: "device_desktop",
+    workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+  })
+  await resolver.resolve(session, "jwt", "F:\\project\\tlbb-rewrite", undefined, { headlessDeviceId: "device_headless" })
+  assert.equal(projectCalls, 1)
+  assert.equal(deviceCalls, 1)
+})
+
+test("ChatUseCase：workDir 自动解析到外部设备时跳过无头设备，并透传项目与工作区", async () => {
+  const calls = { create: [], ensure: 0 }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input, signal, clientId) {
+      calls.create.push({ jwt, orgId, input, clientId })
+      return { id: "jam_auto", primaryMachine: { kind: "device" }, ask: null }
+    },
+    async getJam() { throw new Error("should not reach getJam") },
+    async getJamEvents() { return [] },
+    async interruptJam() {},
+  }
+  const publicApi = {
+    async* streamThread() {
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "OK" }) }
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    },
+  }
+  const device = {
+    async storedId() { return "device_headless" },
+    async owns(session, deviceId) { return deviceId === "device_headless" },
+    async ensure() { calls.ensure += 1; return { id: "device_headless" } },
+    bindWorkspace() {},
+  }
+  const resolver = {
+    async resolve(session, jwt, workDir, signal, options) {
+      assert.equal(workDir, "F:\\project\\tlbb-rewrite\\src")
+      assert.equal(options.headlessDeviceId, "device_headless")
+      return {
+        projectId: "project_tlbb",
+        deviceId: "device_desktop",
+        workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+      }
+    },
+  }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({
+    app,
+    publicApi,
+    device,
+    ids,
+    clock,
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    workspaceResolver: resolver,
+  })
+  for await (const _event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", workDir: "F:\\project\\tlbb-rewrite\\src" })) {}
+  assert.equal(calls.ensure, 0)
+  assert.equal(calls.create.length, 1)
+  const created = calls.create[0]
+  assert.equal(created.input.projectId, "project_tlbb")
+  assert.equal(created.input.deviceId, "device_desktop")
+  assert.deepEqual(created.input.workspace, { kind: "linked", root: "F:\\project\\tlbb-rewrite" })
+})
+
+test("ChatUseCase：自动解析到无头设备时绑定 jam 工作区根目录", async () => {
+  const calls = { create: [], ensure: 0, bind: [] }
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam(jwt, orgId, input) {
+      calls.create.push(input)
+      return { id: "jam_headless", primaryMachine: { kind: "device" }, ask: null }
+    },
+    async getJam() { throw new Error("should not reach getJam") },
+    async getJamEvents() { return [] },
+    async interruptJam() {},
+  }
+  const publicApi = {
+    async* streamThread() {
+      yield { event: "assistant", data: JSON.stringify({ callId: "c1", text: "OK" }) }
+      yield { event: "run", data: JSON.stringify({ phase: "end" }) }
+    },
+  }
+  const device = {
+    async storedId() { return "device_headless" },
+    async owns(session, deviceId) { return deviceId === "device_headless" },
+    async ensure() { calls.ensure += 1; return { id: "device_headless" } },
+    bindWorkspace(session, jamId, root) { calls.bind.push({ jamId, root }) },
+  }
+  const resolver = {
+    async resolve() {
+      return {
+        projectId: "project_tlbb",
+        deviceId: "device_headless",
+        workspace: { kind: "linked", root: "F:\\project\\tlbb-rewrite" },
+      }
+    },
+  }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({
+    app,
+    publicApi,
+    device,
+    ids,
+    clock,
+    tools: new PromptToolBridge(),
+    toolsEnabled: true,
+    workspaceResolver: resolver,
+  })
+  for await (const _event of chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m", workDir: "F:\\project\\tlbb-rewrite" })) {}
+  assert.equal(calls.ensure, 1)
+  assert.equal(calls.create[0].deviceId, "device_headless")
+  assert.equal(calls.bind.length, 1)
+  assert.equal(calls.bind[0].jamId, calls.create[0].jamId)
+  assert.equal(calls.bind[0].root, "F:\\project\\tlbb-rewrite")
 })
 
 test("ChatUseCase：createJam 返回 ask 时跳过 getJam，直接进入流", async () => {

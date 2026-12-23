@@ -13,24 +13,49 @@ export class ChatUseCase {
   constructor(options) {
     this.options = options;
   }
+  async resolveTarget(session, jwt, run) {
+    if (this.options.projectId || this.options.workspace || this.options.deviceId) {
+      return {
+        projectId: this.options.projectId,
+        deviceId: this.options.deviceId,
+        workspace: this.options.workspace,
+      };
+    }
+    if (!run.workDir || !this.options.workspaceResolver)
+      return undefined;
+    const headlessDeviceId = await this.options.device.storedId?.(session)
+      || this.options.device.peek?.(session)?.id
+      || "";
+    return await this.options.workspaceResolver
+      .resolve(session, jwt, run.workDir, run.signal, { headlessDeviceId })
+      .catch(() => undefined);
+  }
   async* stream(session, request, run = {}) {
-    const device = this.options.deviceId ? null : await this.options.device.ensure(session, run.signal);
-    const deviceId = this.options.deviceId || device.id;
+    const jwt = await this.sessionJwt(session, run.signal);
+    const target = await this.resolveTarget(session, jwt, run);
+    const targetDeviceId = target?.deviceId;
+    const useHeadless = !targetDeviceId || await this.options.device.owns?.(session, targetDeviceId);
+    const device = useHeadless ? await this.options.device.ensure(session, run.signal) : null;
+    const deviceId = targetDeviceId || device.id;
+    const projectId = target?.projectId;
+    const workspace = target?.workspace;
     const toolInstruction = this.options.toolsEnabled ? this.options.tools.instruction(request.tools ?? [], request.toolChoice) : "";
     const prompt = buildPrompt(request.messages, { toolInstruction, nonce: this.options.ids.uuid() });
-    const jwt = await this.sessionJwt(session, run.signal);
     const modelId = run.modelId ?? request.model;
     const create = async (promptVariant) => {
       const requestId = this.options.ids.ulid();
+      const jamId = `jam_${this.options.ids.ulid()}`;
+      if (useHeadless && workspace?.kind === "linked" && workspace.root)
+        this.options.device.bindWorkspace?.(session, jamId, workspace.root);
       return await this.options.app.createJam(jwt, session.orgId, {
-        jamId: `jam_${this.options.ids.ulid()}`,
+        jamId,
         requestId,
         clientKey: requestId,
         message: prompt,
         modelId,
         deviceId,
-        ...this.options.projectId ? { projectId: this.options.projectId } : {},
-        ...this.options.workspace ? { workspace: this.options.workspace } : {},
+        ...projectId ? { projectId } : {},
+        ...workspace ? { workspace } : {},
         ...run.reasoningMode ? { reasoningMode: run.reasoningMode } : {},
         ...run.files && run.files.length > 0 ? { files: run.files } : {},
         ...promptVariant ? { promptVariant } : {}
@@ -58,7 +83,7 @@ export class ChatUseCase {
       }
     }
     if (thread.primaryMachine.kind !== "device") {
-      throw new CapyError("upstream_unavailable", "Capy 没有把线程放到无头设备（返回了云端机器）");
+      throw new CapyError("upstream_unavailable", "Capy 没有把线程放到设备（返回了云端机器）");
     }
     run.onThread?.(thread);
     const createBlocked = askError(thread);

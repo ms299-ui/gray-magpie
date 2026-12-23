@@ -114,6 +114,61 @@ export class CapyAppClient {
     });
   }
 
+  async listProjects(jwt, orgId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/projects`, {
+      method: "GET",
+      ...signal ? { signal } : {}
+    }, {}, undefined, clientId);
+    const list = Array.isArray(body) ? body : body && typeof body === "object" && Array.isArray(body.items) ? body.items : [];
+    return list.flatMap((item) => {
+      if (!item || typeof item !== "object")
+        return [];
+      const id = typeof item.id === "string" ? item.id : "";
+      if (!id)
+        return [];
+      const repos = Array.isArray(item.repos) ? item.repos.flatMap((repo) => {
+        if (typeof repo === "string")
+          return repo ? [repo] : [];
+        if (repo && typeof repo === "object" && typeof repo.repoFullName === "string" && repo.repoFullName)
+          return [repo.repoFullName];
+        return [];
+      }) : [];
+      return [{
+        id,
+        name: typeof item.name === "string" ? item.name : "",
+        code: typeof item.code === "string" ? item.code : "",
+        repos
+      }];
+    });
+  }
+
+  async listDeviceWorkspaces(jwt, orgId, signal, clientId = "") {
+    const body = await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/devices`, {
+      method: "GET",
+      ...signal ? { signal } : {}
+    }, {}, undefined, clientId);
+    const list = Array.isArray(body) ? body : body && typeof body === "object" && Array.isArray(body.items) ? body.items : [];
+    return list.flatMap((item) => {
+      if (!item || typeof item !== "object")
+        return [];
+      const id = typeof item.id === "string" ? item.id : "";
+      if (!id)
+        return [];
+      const workspaces = Array.isArray(item.workspaces) ? item.workspaces.flatMap((workspace) => {
+        if (!workspace || typeof workspace !== "object" || typeof workspace.root !== "string" || !workspace.root)
+          return [];
+        const repos = Array.isArray(workspace.repos) ? workspace.repos.filter((repo) => typeof repo === "string" && repo) : [];
+        return [{ root: workspace.root, repos }];
+      }) : [];
+      return [{
+        id,
+        name: typeof item.name === "string" ? item.name : "",
+        connected: item.connected === true,
+        workspaces
+      }];
+    });
+  }
+
   async renameDevice(jwt, orgId, deviceId, name, signal, clientId = "") {
     await this.json(jwt, `/orgs/${encodeURIComponent(orgId)}/devices/${encodeURIComponent(deviceId)}`, {
       method: "PATCH",

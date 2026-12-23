@@ -107,9 +107,20 @@
 ```
 
 - 项目不在 body 里：桌面端有项目时走 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，无项目时走 `POST /app/orgs/{orgId}/jams`。`MAGPIE_CAPY_PROJECT_ID` 设置后本插件走项目端点；不设时走无项目端点。
-- `device.workspace` 来自 `MAGPIE_CAPY_WORKSPACE`，支持 `linked`（`root`，可选 `roots` 映射）与 `worktree`（可选 `repos`、`base`、`startFromOrigin`、`root`）；不设时仍是 `{ "kind": "worktree" }`。`MAGPIE_CAPY_DEVICE_ID` 可覆盖 `device.deviceId`，此时插件不再连接自己的无头设备。
+- `device.workspace` 来自 `MAGPIE_CAPY_WORKSPACE`，支持 `linked`（`root`，可选 `roots` 映射）与 `worktree`（可选 `repos`、`base`、`startFromOrigin`、`root`）；不设时由自动解析决定，匹配不到才用 `{ "kind": "worktree" }`。`MAGPIE_CAPY_DEVICE_ID` 可覆盖 `device.deviceId`，此时插件不再连接自己的无头设备。
 - `files`、`promptVariant`、`reasoningMode` 仅在存在时出现。
 - `model.modes` 仅在需要时出现；`model.reasoningMode` 只在模型声明的 `reasoningModes` 内发送。
+
+### 3.1 自动项目/工作区解析
+
+未设置 `MAGPIE_CAPY_PROJECT_ID`、`MAGPIE_CAPY_WORKSPACE`、`MAGPIE_CAPY_DEVICE_ID` 时，`ChatUseCase` 按每次请求的 `x-magpie-work-dir` 自动解析目标：
+
+- magpie 在插件 fetch 上带 `x-magpie-work-dir`（percent-encoded 的 agent 工作目录）与 `x-magpie-work-git`；插件只读取，不转发给 Capy。Windows 下 `/mnt/<盘符>/...` 会转成 `<盘符>:\...`。
+- `WorkspaceResolver` 调用 `GET /app/orgs/{orgId}/projects` 与 `GET /app/orgs/{orgId}/devices`，按账号缓存 60 秒（完全失败时只缓存 5 秒）。
+- 用最长目录前缀把 `workDir` 匹配到某个设备的 `workspaces[].root`；再用该工作区的 `repos`（为空时尝试 `git remote origin`）匹配项目仓库，匹配不到时用目录名匹配项目 `name`/`code`。
+- 同一目录出现在多个设备时，优先本机主机名对应的设备、已连接的外部设备（如桌面端），最后才是无头设备；匹配到的设备离线时退回无头设备。
+- 匹配成功返回 `{ projectId, deviceId, workspace: { kind: "linked", root } }`；匹配不到返回空，退回无项目线程。
+- 固定环境变量任意一个存在时，自动解析整体关闭，按固定值发送。
 - `clientKey` 当前桌面端默认等于 `requestId`；旧版抓包（0.9.2）曾使用独立 UUID，本插件以 0.13.1 代码为准。
 - `deviceGrant`：桌面端在创建 device jam 前会尝试签 `thread-grant`，但生产版 0.13.1 只对 staging tunnel host 配置了 device trust pin；生产 tunnel host 没有 pin，device trust 关闭，渲染层 signer 返回 `undefined`，`lV` 直接返回，因此生产桌面端实际不发送 `deviceGrant`。本插件不实现该字段。
 - `promptVariant`：桌面端 UI 有 `Default` / `Minimal` 两档，默认 `default`；实验 `prompt_variants` 未开启时桌面端完全不发该字段。本插件默认不发 `promptVariant`；设置 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 才显式尝试 `minimal`，遇 403 自动回退为不带 variant 并记住该账号。
@@ -156,13 +167,13 @@
 ```
 
 - 参考实现曾发送 `clientVersion: "magpie-headless 1.0"` 且没有 `desktop: true`；这是明显的非官方客户端信号，本插件已改为桌面端形态。
-- 配置 `MAGPIE_CAPY_WORKSPACE=linked:<目录>` 时，`hello` 与 `workspaces-changed` 上报该目录（`roots` 映射会拆成多条并按仓库归属填充 `repos`；未提供映射时会尝试从该目录的 `git remote origin` 推断 `owner/repo`）；`worktree` 工作区仍上报空数组。
+- `hello` 与 `workspaces-changed` 上报本机可用的 linked 工作区：配置了 `MAGPIE_CAPY_WORKSPACE=linked:<目录>` 时包含该目录（`roots` 映射会拆成多条并按仓库归属填充 `repos`；未提供映射时尝试从 `git remote origin` 推断 `owner/repo`）；连接前还会读取 `/devices`，把其他设备上、且本机真实存在的 linked 目录镜像到无头设备。`worktree` 工作区不上报。
 - 收到 `session-config` 后校验 `orgId`，发送 `workspaces-changed`、`ready`，并启动 10 秒客户端 `ping`（桌面端在 ready 后同样周期发送 `ping`）；收到服务端 `ping` 回 `pong`。
 - `installId` 为 `inst_` + 32 位十六进制 UUID（桌面端 `inst_${randomUUID().replaceAll("-", "")}`），随设备凭据持久化；旧状态文件缺失时生成并回写。
 - `hardware` 使用本机 CPU 型号、核心数、内存、OS 名称/版本；Windows 下在连接前用 PowerShell/CIM 探测（4 秒超时、进程内缓存）并映射桌面端字段：`formFactor`（cloud/server/laptop/desktop）、`vendor`、`model`、`modelIdentifier`（Lenovo 将 `version` 映射为 `model`、`Win32_ComputerSystem.Model` 映射为 `modelIdentifier`）；探测失败或非 Windows 回退 Node 基础字段，无效值省略，不伪造。`drive`/`driveEngineVersion`/`driveProtocolVersion` 在 Windows 桌面端因 drive 仅支持 Linux 而省略，本插件同样省略；`trust` 在生产版无 pin 时省略。
 - 设备 token 在 Windows 用 DPAPI 加密保存为 `tokenCiphertext`；其他平台明文保存但目录 0700、文件 0600。状态目录可用 `MAGPIE_CAPY_STATE_DIR` 覆盖。
 - 机器工具：默认 `files`（`worktree_ensure`、`worktree_list`、`read`、`file_read`、`write`、`edit`、`file_write`）；`MAGPIE_CAPY_MACHINE_TOOLS=full` 才允许 `bash`；`off` 全部拒绝。`bash` 使用环境变量白名单、不加载 profile、超时杀进程组，审计只记录命令摘要、耗时与退出码，不记录 stdout/stderr。
-- 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置 `linked` 工作区时，`worktree_ensure` 固定返回该目录，机器工具默认根目录也切到该目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
+- 路径约束：拒绝 NUL、Windows UNC/设备路径、盘符相对路径、符号链接逃逸；`worktree_ensure` 的 root 必须位于 worktree base 内；配置或镜像了 linked 工作区时，`worktree_ensure` 按请求 root 精确匹配 linked 根目录（或 linked 根目录内、且不在 worktree base 内的路径），否则仍按 worktree base 处理；`ChatUseCase` 在 `createJam` 前按 jam id 绑定 linked 根目录，机器工具优先使用该 jam 的根目录；`JamRootRegistry` 按 jam id 记录 root，TTL 30 分钟、容量 64。
 - 账号暂停：隧道连接失败时先探测 `GET /app/me`（5 秒超时）；若返回 403 且 `_tag` 为 `capy/AccountSuspended`，关闭现有设备、不重新配对，并按账号退避 60 秒；退避期内直接返回暂停错误，不再发起隧道或配对请求。`createJam`/`getJam` 返回暂停时也会触发同一退避，且 `promptVariant` 回退不会对暂停账号重复请求。
 
 ### 4.1 realtime WebSocket
@@ -240,9 +251,9 @@
 | 变量 | 作用 |
 |---|---|
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
-| `MAGPIE_CAPY_PROJECT_ID` | 创建线程时带上的项目 id；不设则线程没有项目 |
-| `MAGPIE_CAPY_DEVICE_ID` | 覆盖 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；设置后不再连接插件自己的无头设备 |
-| `MAGPIE_CAPY_WORKSPACE` | `linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；默认 `{ kind: "worktree" }` |
+| `MAGPIE_CAPY_PROJECT_ID` | 固定项目 id；不设时按 `x-magpie-work-dir` 自动匹配 |
+| `MAGPIE_CAPY_DEVICE_ID` | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；不设时自动选择匹配工作区的已连接设备 |
+| `MAGPIE_CAPY_WORKSPACE` | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON；不设时自动匹配 `linked`，匹配不到才用 `{ kind: "worktree" }` |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |

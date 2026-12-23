@@ -22,7 +22,7 @@
 - **桌面端协议对齐** —— 请求头使用 `Capy/0.13.1 Chrome/156.0.8078.100 Electron/45.3.3` UA、完整五项 `x-capy-client-features`、每账号持久化的 32 位十六进制 `x-capy-client-id`、IANA `x-capy-client-timezone`、`x-capy-client-surface: desktop` 与逐请求 `traceparent`；`/events` 与 `POST /jams/by-id` 等 store worker 端点使用 `x-capy-timezone` 且不带 client-id/sec-ch-ua，与桌面端两套请求头一致。
 - **realtime 优先与回退** —— 对话优先连接桌面端 realtime WebSocket（`auth` + `subscribe`，消费 `text-delta`/`message_user` final/`run-end`/`turn-end`）；未产出文本前连接失败自动回退公共 API SSE，已产出文本后断开直接报错并中断线程；连接失败退避 60 秒，可用 `MAGPIE_CAPY_REALTIME=0` 关闭。
 - **性能优化** —— 桌面版本探测后台进行，不阻塞首个请求；`createJam` 已返回 `ask` 时跳过额外 `getJam`；登录/刷新/模型列表时后台预热设备隧道（`MAGPIE_CAPY_PREWARM_DEVICE=0` 可关闭），首次对话无需等待设备连接。
-- **createJam 对齐** —— 只发送有值字段（不显式 null），`clientKey` 默认等于 `requestId`（ULID），`model` 只带 `modelId` 与可选 `reasoningMode`/`modes`，`device` 为 `{ deviceId, workspace }`；可用 `MAGPIE_CAPY_PROJECT_ID`、`MAGPIE_CAPY_DEVICE_ID`、`MAGPIE_CAPY_WORKSPACE` 指定项目、设备与工作区（`linked` 目录或 `worktree` 仓库），默认仍是 `{ kind: "worktree" }`。设置 `MAGPIE_CAPY_PROJECT_ID` 时走桌面端的项目端点 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，不设时走无项目端点；`promptVariant` 默认不发（桌面端默认 `default`），需要时可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。生产版 0.13.1 不发送 `deviceGrant`，本插件同样不实现。
+- **createJam 对齐与自动项目/工作区** —— 只发送有值字段（不显式 null），`clientKey` 默认等于 `requestId`（ULID），`model` 只带 `modelId` 与可选 `reasoningMode`/`modes`，`device` 为 `{ deviceId, workspace }`。未设置 `MAGPIE_CAPY_PROJECT_ID`/`MAGPIE_CAPY_WORKSPACE`/`MAGPIE_CAPY_DEVICE_ID` 时，按 magpie 请求头 `x-magpie-work-dir` 自动匹配 Capy 项目与设备工作区：读取 `/projects` 与 `/devices`，用最长目录前缀匹配本机已链接的文件夹，再按仓库（或项目名）匹配项目，优先选择已连接的本机桌面端设备并发送 `linked` 工作区；匹配不到时退回无项目线程。设置 `MAGPIE_CAPY_PROJECT_ID` 时走桌面端的项目端点 `POST /app/orgs/{orgId}/projects/{projectId}/jams`，不设时走无项目端点；固定环境变量仍可覆盖自动模式。`promptVariant` 默认不发（桌面端默认 `default`），需要时可用 `MAGPIE_CAPY_PROMPT_VARIANT=minimal` 显式尝试。生产版 0.13.1 不发送 `deviceGrant`，本插件同样不实现。
 - **无头设备隧道** —— WebSocket 握手带 `x-capy-device-sso-refusal: 1`；hello 使用 `clientVersion: "desktop 0.13.1"`、`desktop: true`、持久化 `installId` 与本机 `hardware` 信息（Windows 下探测 `formFactor`/`vendor`/`model`/`modelIdentifier` 及 CPU/内存/OS）；配置 `linked` 工作区时会在 hello 与 `workspaces-changed` 上报该目录，并把机器工具根目录切到该目录；支持 `session-config`、`workspaces-changed`、`ready`、`ping`/`pong` 与 10 秒客户端 ping。
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
 - **OpenAI 兼容层** —— `/models`、`/chat/completions`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、请求体 2MB 上限。
@@ -111,9 +111,9 @@ npm pack --dry-run
 | 变量 | 作用 |
 |---|---|
 | `MAGPIE_CAPY_PROVIDER_ID` | 覆盖 provider id（默认 `capy`） |
-| `MAGPIE_CAPY_PROJECT_ID` | 创建线程时带上的项目 id；不设则线程没有项目 |
-| `MAGPIE_CAPY_DEVICE_ID` | 覆盖 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`；例如指向已登录的 Capy 桌面端设备）；设置后不再连接插件自己的无头设备 |
-| `MAGPIE_CAPY_WORKSPACE` | 创建线程时的工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON（`{"kind":"linked","root":"...","roots":{...}}` / `{"kind":"worktree","repos":[...],"base":{...}}`）；默认 `{ kind: "worktree" }` |
+| `MAGPIE_CAPY_PROJECT_ID` | 固定项目 id；不设时按 `x-magpie-work-dir` 自动匹配项目 |
+| `MAGPIE_CAPY_DEVICE_ID` | 固定 `createJam` 的 `deviceId`（`device_...`，不是 `machine_...`）；不设时自动选择匹配工作区的已连接设备 |
+| `MAGPIE_CAPY_WORKSPACE` | 固定工作区：`linked:<绝对目录>`、`worktree[:repo1,repo2]` 或 JSON（`{"kind":"linked","root":"...","roots":{...}}` / `{"kind":"worktree","repos":[...],"base":{...}}`）；不设时自动匹配 `linked` 工作区，匹配不到才用 `{ kind: "worktree" }` |
 | `MAGPIE_CAPY_PROMPT_VARIANT` | `auto` / `default`（默认不发 variant）/ `minimal`（显式尝试，403 回退） |
 | `MAGPIE_CAPY_REALTIME` | `1`（默认，realtime 优先）/ `0`（关闭，直接走公共 SSE） |
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
@@ -132,7 +132,7 @@ npm pack --dry-run
 
 **为什么登录后提示“登录已失效”？** 可能是 Clerk 会话过期或 API key 被撤销。重新登录即可；插件会在刷新时先验 Clerk 会话，再验 API key，失效时自动重新 mint。
 
-**为什么线程在空目录里、读不到仓库文件？** 没有带 `projectId`/`workspace` 时，Capy 会在无头设备的 worktree 根目录下建一个空目录。设置 `MAGPIE_CAPY_PROJECT_ID` 指向目标项目，并用 `MAGPIE_CAPY_WORKSPACE=linked:<仓库绝对目录>` 让无头设备直接使用现有 checkout；或者把 `MAGPIE_CAPY_DEVICE_ID` 指向已在 Capy 桌面端登录并链接了该目录的设备。`worktree` 工作区在无头设备上仍只会建空目录，需要真实 git worktree 时请用 `linked` 或桌面端设备。
+**为什么线程在空目录里、读不到仓库文件？** 没有匹配到项目/工作区时，Capy 会在无头设备的 worktree 根目录下建一个空目录。默认自动模式会按 magpie 的 `x-magpie-work-dir` 匹配 Capy 桌面端已链接的文件夹（Project folders）并自动带项目和 `linked` 工作区；如果当前目录还没链接，先在 Capy 桌面端把该文件夹链接到对应项目。也可以固定设置 `MAGPIE_CAPY_PROJECT_ID` 与 `MAGPIE_CAPY_WORKSPACE=linked:<仓库绝对目录>`，或用 `MAGPIE_CAPY_DEVICE_ID` 指向已登录的桌面端设备。`worktree` 工作区在无头设备上仍只会建空目录，需要真实 git worktree 时请用 `linked` 或桌面端设备。
 
 **为什么对话提示“Capy 没有把线程放到无头设备”？** Capy 返回了云端机器而不是 device。插件需要无头设备隧道；请确认设备配对成功，且 `MAGPIE_CAPY_MACHINE_TOOLS` 不是 `off`。
 

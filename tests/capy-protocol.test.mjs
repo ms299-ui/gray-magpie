@@ -38,7 +38,12 @@ import {
   resolveCookieCredential,
 } from "../src/capy/adapters/capy/cookie-login.mjs"
 import { authRecordOf, authRefreshOf, sessionOfAuth } from "../src/capy/adapters/host/magpie-auth.mjs"
-import { normalizeWorkspace } from "../src/capy/domain/workspace.mjs"
+import {
+  isPathInside,
+  matchProject,
+  matchWorkspaceRoot,
+  normalizeWorkspace,
+} from "../src/capy/domain/workspace.mjs"
 import { LoginUseCase } from "../src/capy/application/login.mjs"
 import {
   ACCOUNT_SUSPENDED_TAG,
@@ -266,6 +271,66 @@ test("normalizeWorkspace：支持 linked/worktree 简写与 JSON，拒绝非法�
   assert.throws(() => normalizeWorkspace("bogus"), (error) => error?.kind === "invalid_request")
   assert.throws(() => normalizeWorkspace({ kind: "linked" }), (error) => error?.kind === "invalid_request")
   assert.throws(() => normalizeWorkspace({ kind: "worktree", repos: "owner/a" }), (error) => error?.kind === "invalid_request")
+})
+
+test("matchWorkspaceRoot/matchProject：按最长目录前缀匹配工作区，再按仓库或项目名匹配项目", () => {
+  const candidates = [
+    { deviceId: "device_desktop", connected: true, root: "F:\\project", repos: [] },
+    { deviceId: "device_desktop", connected: true, root: "F:\\project\\tlbb-rewrite", repos: ["wengchengjian/tlbb-rewrite"] },
+    { deviceId: "device_other", connected: false, root: "F:\\project\\magpie-capy", repos: ["wengchengjian/magpie-capy-desktop"] },
+  ]
+  const matched = matchWorkspaceRoot("F:\\project\\tlbb-rewrite\\src\\main.ts", candidates, "win32")
+  assert.equal(matched.root, "F:\\project\\tlbb-rewrite")
+  assert.equal(matched.deviceId, "device_desktop")
+  assert.equal(matchWorkspaceRoot("F:\\project\\tlbb-rewrite\\src", candidates, "win32").root, "F:\\project\\tlbb-rewrite")
+  assert.equal(matchWorkspaceRoot("F:\\other\\repo", candidates, "win32"), undefined)
+  assert.equal(isPathInside("F:\\project\\tlbb-rewrite", "F:\\project\\tlbb-rewrite\\src", "win32"), true)
+  assert.equal(isPathInside("F:\\project\\tlbb-rewrite", "F:\\project\\tlbb-rewrite-2", "win32"), false)
+
+  const projects = [
+    { id: "project_tlbb", name: "tlbb-rewrite", code: "TLBB", repos: ["wengchengjian/tlbb-rewrite"] },
+    { id: "project_magpie", name: "magpie-capy", code: "MAGP", repos: [] },
+  ]
+  assert.equal(matchProject(projects, ["wengchengjian/tlbb-rewrite"], "F:\\project\\tlbb-rewrite").id, "project_tlbb")
+  assert.equal(matchProject(projects, [], "F:\\project\\magpie-capy").id, "project_magpie")
+  assert.equal(matchProject(projects, ["someone/unknown"], "F:\\project\\unknown"), undefined)
+})
+
+test("CapyAppClient.listProjects/listDeviceWorkspaces 解析项目仓库与设备工作区", async () => {
+  const fetchImpl = fakeFetch(async (url) => {
+    if (url.endsWith("/projects")) {
+      return jsonResponse([{
+        id: "project_1",
+        name: "tlbb-rewrite",
+        code: "TLBB",
+        repos: [{ repoFullName: "wengchengjian/tlbb-rewrite", baseBranch: "main" }],
+      }])
+    }
+    if (url.endsWith("/devices")) {
+      return jsonResponse([{
+        id: "device_1",
+        name: "DESKTOP",
+        connected: true,
+        workspaces: [{ root: "F:\\project\\tlbb-rewrite", repos: ["wengchengjian/tlbb-rewrite"] }],
+      }])
+    }
+    return jsonResponse({})
+  })
+  const app = new CapyAppClient(fetchImpl, undefined, { currentVersion: async () => "0.13.1" })
+  const projects = await app.listProjects("jwt-token", "org_1", undefined, "0123456789abcdef0123456789abcdef")
+  assert.deepEqual(projects, [{
+    id: "project_1",
+    name: "tlbb-rewrite",
+    code: "TLBB",
+    repos: ["wengchengjian/tlbb-rewrite"],
+  }])
+  const devices = await app.listDeviceWorkspaces("jwt-token", "org_1", undefined, "0123456789abcdef0123456789abcdef")
+  assert.deepEqual(devices, [{
+    id: "device_1",
+    name: "DESKTOP",
+    connected: true,
+    workspaces: [{ root: "F:\\project\\tlbb-rewrite", repos: ["wengchengjian/tlbb-rewrite"] }],
+  }])
 })
 
 test("CapyAppClient.createJam 支持项目端点与自定义 workspace", async () => {

@@ -339,10 +339,10 @@ test("HeadlessDevice 配置 linked 工作区：hello/workspaces-changed 上报�
     assert.equal(changed.type, "workspaces-changed")
     assert.deepEqual(changed.workspaces, hello.workspaces)
 
-    const ensured = await machineResult("worktree_ensure", { root: join(base, "ignored") }, {
+    const ensured = await machineResult("worktree_ensure", { root: linked }, {
       base,
       root: linked,
-      linkedRoot: linked,
+      linkedRoots: [linked],
       capability: "files",
     })
     assert.equal(ensured.status, "succeeded")
@@ -390,6 +390,154 @@ test("HeadlessDevice linked 工作区会从 git origin 推断 repos", () => {
     }])
   } finally {
     rmSync(linked, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDevice 支持多个 linked 工作区：worktree_ensure 按请求 root 匹配，bindWorkspace 记录 jam 根目录", async () => {
+  const base = tempDir()
+  const first = tempDir()
+  const second = tempDir()
+  const device = new HeadlessDevice({
+    credential: {
+      orgId: "org_1",
+      deviceId: "device_1",
+      name: "host",
+      token: "capyd_test_token",
+    },
+    worktreeBase: base,
+    workspaces: [
+      { root: first, repos: ["owner/first"], dirty: false, insertions: 0, deletions: 0, missing: false },
+      { root: second, repos: ["owner/second"], dirty: false, insertions: 0, deletions: 0, missing: false },
+    ],
+    capability: "files",
+  })
+  try {
+    assert.deepEqual(device.workspaces.map((entry) => entry.root), [first, second])
+    const ensuredFirst = await machineResult("worktree_ensure", { root: first }, {
+      base,
+      root: base,
+      linkedRoots: device.linkedRoots,
+      capability: "files",
+    })
+    assert.equal(ensuredFirst.status, "succeeded")
+    assert.equal(ensuredFirst.result.root, first)
+    const ensuredSecond = await machineResult("worktree_ensure", { root: second }, {
+      base,
+      root: base,
+      linkedRoots: device.linkedRoots,
+      capability: "files",
+    })
+    assert.equal(ensuredSecond.status, "succeeded")
+    assert.equal(ensuredSecond.result.root, second)
+    const ensuredWorktree = await machineResult("worktree_ensure", { root: join(base, "jam_1") }, {
+      base,
+      root: base,
+      linkedRoots: device.linkedRoots,
+      capability: "files",
+    })
+    assert.equal(ensuredWorktree.status, "succeeded")
+    assert.ok(ensuredWorktree.result.root.startsWith(base))
+    device.bindWorkspace("jam_2", second)
+    assert.equal(device.roots.get("jam_2"), second)
+  } finally {
+    device.close()
+    rmSync(base, { recursive: true, force: true })
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDeviceRuntime 会把本机存在的设备工作区镜像到无头设备", async () => {
+  FakeWebSocket.instances = []
+  const linked = tempDir()
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async listDevices() { return [{ id: "device_1", connected: true }] },
+    async listDeviceWorkspaces() {
+      return [
+        { id: "device_desktop", connected: true, workspaces: [{ root: linked, repos: ["owner/repo"] }] },
+        { id: "device_remote", connected: true, workspaces: [{ root: join(linked, "missing-on-this-machine"), repos: ["owner/remote"] }] },
+      ]
+    },
+    async renameDevice() {},
+  }
+  const store = {
+    async load() {
+      return {
+        orgId: "org_1",
+        deviceId: "device_1",
+        name: "host",
+        token: "capyd_test_token",
+      }
+    },
+    async save() {},
+  }
+  const runtime = new HeadlessDeviceRuntime({
+    app,
+    store,
+    clock: { now: () => 1000, async sleep() {} },
+    deviceName: "host",
+    env: {},
+    WebSocketImpl: FakeWebSocket,
+    hardware: hardwareInfo(),
+  })
+  const session = {
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+  }
+  try {
+    const pending = runtime.ensure(session)
+    await new Promise((resolve) => setImmediate(resolve))
+    const ws = FakeWebSocket.instances[0]
+    ws.open()
+    const hello = JSON.parse(ws.sent[0])
+    assert.deepEqual(hello.workspaces, [{
+      root: linked,
+      repos: ["owner/repo"],
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing: false,
+    }])
+    ws.message(JSON.stringify({ type: "session-config", orgId: "org_1" }))
+    await pending
+    runtime.close()
+  } finally {
+    runtime.close()
+    rmSync(linked, { recursive: true, force: true })
+  }
+})
+
+test("HeadlessDeviceRuntime：storedId/owns 识别本账号的无头设备，bindWorkspace 对未连接设备安全", async () => {
+  const store = {
+    async load() {
+      return {
+        orgId: "org_1",
+        deviceId: "device_1",
+        name: "host",
+        token: "capyd_test_token",
+      }
+    },
+    async save() {},
+  }
+  const runtime = new HeadlessDeviceRuntime({
+    app: {},
+    store,
+    clock: { now: () => 1000, async sleep() {} },
+    env: {},
+    WebSocketImpl: FakeWebSocket,
+    hardware: hardwareInfo(),
+  })
+  const session = { uid: "user_1", orgId: "org_1" }
+  try {
+    assert.equal(await runtime.storedId(session), "device_1")
+    assert.equal(await runtime.owns(session, "device_1"), true)
+    assert.equal(await runtime.owns(session, "device_2"), false)
+    runtime.bindWorkspace(session, "jam_1", "/tmp/workspace")
+  } finally {
+    runtime.close()
   }
 })
 

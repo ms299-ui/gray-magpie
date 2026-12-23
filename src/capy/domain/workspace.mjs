@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { CapyError } from "./errors.mjs";
 
 const KINDS = new Set(["linked", "worktree"]);
@@ -99,4 +101,83 @@ export function normalizeWorkspace(value) {
 
 export function workspaceFromEnv(env = process.env) {
   return normalizeWorkspace(env.MAGPIE_CAPY_WORKSPACE);
+}
+
+export function detectGitRepo(root) {
+  try {
+    const url = execFileSync("git", ["-C", root, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const match = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/iu.exec(url);
+    return match ? `${match[1]}/${match[2]}` : "";
+  } catch {
+    return "";
+  }
+}
+
+function pathImpl(platform) {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
+export function normalizePathForMatch(value, platform = process.platform) {
+  const p = pathImpl(platform);
+  const resolved = p.resolve(String(value ?? ""));
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function isPathInside(root, target, platform = process.platform) {
+  const p = pathImpl(platform);
+  const base = normalizePathForMatch(root, platform);
+  const abs = normalizePathForMatch(target, platform);
+  const rel = p.relative(base, abs);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
+}
+
+export function matchWorkspaceRoot(workDir, candidates, platform = process.platform) {
+  let best;
+  let bestLength = -1;
+  for (const candidate of candidates ?? []) {
+    if (!candidate || typeof candidate.root !== "string" || !candidate.root.trim())
+      continue;
+    if (!isPathInside(candidate.root, workDir, platform))
+      continue;
+    const length = normalizePathForMatch(candidate.root, platform).length;
+    if (length > bestLength) {
+      best = candidate;
+      bestLength = length;
+    }
+  }
+  if (!best)
+    return undefined;
+  return {
+    deviceId: best.deviceId,
+    name: typeof best.name === "string" ? best.name : "",
+    root: best.root,
+    repos: Array.isArray(best.repos) ? best.repos : [],
+    connected: best.connected === true,
+  };
+}
+
+export function matchProject(projects, repos, root) {
+  const wanted = new Set((repos ?? []).filter((repo) => typeof repo === "string" && repo).map((repo) => repo.toLowerCase()));
+  for (const project of projects ?? []) {
+    if (!project || typeof project !== "object")
+      continue;
+    const projectRepos = Array.isArray(project.repos) ? project.repos : [];
+    if (projectRepos.some((repo) => wanted.has(String(repo).toLowerCase())))
+      return project;
+  }
+  const cleaned = String(root ?? "").replace(/[\\/]+$/u, "");
+  const base = (cleaned.split(/[\\/]/u).pop() ?? "").toLowerCase();
+  if (!base)
+    return undefined;
+  const byName = (projects ?? []).filter((project) => {
+    if (!project || typeof project !== "object")
+      return false;
+    return String(project.name ?? "").toLowerCase() === base || String(project.code ?? "").toLowerCase() === base;
+  });
+  return byName.length === 1 ? byName[0] : undefined;
 }

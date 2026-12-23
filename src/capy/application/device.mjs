@@ -22,6 +22,15 @@ export class DeviceUseCase {
   peek(session) {
     return this.runtime.peek(session);
   }
+  async storedId(session) {
+    return await this.runtime.storedId?.(session) ?? "";
+  }
+  async owns(session, deviceId) {
+    return await this.runtime.owns?.(session, deviceId) ?? false;
+  }
+  bindWorkspace(session, jamId, root) {
+    this.runtime.bindWorkspace?.(session, jamId, root);
+  }
   noteSuspended(session) {
     this.runtime.noteSuspended?.(session);
   }

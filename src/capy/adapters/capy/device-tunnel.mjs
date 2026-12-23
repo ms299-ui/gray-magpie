@@ -1,11 +1,11 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { accountKey } from "../../domain/account.mjs";
 import { CapyError, accountSuspendedError, isAccountSuspended } from "../../domain/errors.mjs";
-import { normalizeWorkspace } from "../../domain/workspace.mjs";
+import { detectGitRepo, isPathInside, normalizePathForMatch, normalizeWorkspace } from "../../domain/workspace.mjs";
 import { dpapiProtect, dpapiUnprotect } from "../platform/dpapi.mjs";
 import { ulid } from "../platform/ulid.mjs";
 import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
@@ -225,20 +225,6 @@ export function resolveWorktreeBase(explicit) {
   if (raw.startsWith("~/"))
     return path.join(os.homedir(), raw.slice(2));
   return raw;
-}
-function detectGitRepo(root) {
-  try {
-    const url = execFileSync("git", ["-C", root, "remote", "get-url", "origin"], {
-      encoding: "utf8",
-      timeout: 1500,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-    const match = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/iu.exec(url);
-    return match ? `${match[1]}/${match[2]}` : "";
-  } catch {
-    return "";
-  }
 }
 function linkedWorkspaces(workspace) {
   if (!workspace || workspace.kind !== "linked")
@@ -648,18 +634,37 @@ export async function machineResult(handler, params, context) {
   if (refusal)
     return fail("MachineServer.Unavailable", refusal);
   if (handler === "worktree_ensure") {
-    if (ctx.linkedRoot) {
-      const linkedRoot = path.resolve(ctx.linkedRoot);
-      let created = false;
-      if (!fs.existsSync(linkedRoot)) {
-        try {
-          fs.mkdirSync(linkedRoot, { recursive: true, mode: 448 });
-          created = true;
-        } catch (error) {
-          return fileFailure(error);
-        }
+    const linkedRoots = (ctx.linkedRoots ?? (ctx.linkedRoot ? [ctx.linkedRoot] : []))
+      .filter((root) => typeof root === "string" && root.trim())
+      .map((root) => path.resolve(root));
+    if (linkedRoots.length > 0) {
+      const requested = String(params.root ?? "").trim();
+      let chosen = "";
+      if (requested) {
+        const abs = path.resolve(requested);
+        const absKey = normalizePathForMatch(abs);
+        chosen = linkedRoots.find((root) => normalizePathForMatch(root) === absKey) ?? "";
+        if (!chosen && !isPathInside(ctx.base, abs))
+          chosen = linkedRoots.find((root) => isPathInside(root, abs)) ?? "";
       }
-      return ok({ root: linkedRoot, created, checkouts: [] });
+      if (!chosen && !requested) {
+        const boundKey = ctx.root ? normalizePathForMatch(ctx.root) : "";
+        chosen = linkedRoots.find((root) => normalizePathForMatch(root) === boundKey) ?? "";
+        if (!chosen && linkedRoots.length === 1)
+          chosen = linkedRoots[0];
+      }
+      if (chosen) {
+        let created = false;
+        if (!fs.existsSync(chosen)) {
+          try {
+            fs.mkdirSync(chosen, { recursive: true, mode: 448 });
+            created = true;
+          } catch (error) {
+            return fileFailure(error);
+          }
+        }
+        return ok({ root: chosen, created, checkouts: [] });
+      }
     }
     const requested = String(params.root ?? "");
     let root = "";
@@ -805,6 +810,7 @@ export class HeadlessDevice {
   workspace;
   defaultRoot;
   workspaces;
+  linkedRoots;
   capability;
   audit;
   hardware;
@@ -826,8 +832,11 @@ export class HeadlessDevice {
     this.WebSocketImpl = Impl;
     this.worktreeBase = resolveWorktreeBase(options.worktreeBase);
     this.workspace = normalizeWorkspace(options.workspace);
+    this.workspaces = Array.isArray(options.workspaces) ? options.workspaces : linkedWorkspaces(this.workspace);
+    this.linkedRoots = this.workspaces
+      .filter((entry) => entry && typeof entry.root === "string" && entry.root.trim())
+      .map((entry) => path.resolve(entry.root));
     this.defaultRoot = this.workspace?.kind === "linked" ? path.resolve(this.workspace.root) : this.worktreeBase;
-    this.workspaces = linkedWorkspaces(this.workspace);
     this.capability = options.capability ?? "files";
     this.audit = options.audit;
     this.hardware = options.hardware && typeof options.hardware === "object" && !Array.isArray(options.hardware) ? options.hardware : null;
@@ -838,6 +847,11 @@ export class HeadlessDevice {
       name: this.credential.name,
       connected: this.ready
     };
+  }
+  bindWorkspace(jamId, root) {
+    if (!jamId || typeof root !== "string" || !root.trim())
+      return;
+    this.roots.set(jamId, path.resolve(root));
   }
   async ensure(timeoutMs = READY_TIMEOUT_MS, signal) {
     if (signal?.aborted)
@@ -1131,7 +1145,7 @@ export class HeadlessDevice {
       result = await machineResult(handler, params, {
         base: this.worktreeBase,
         root,
-        ...this.workspace?.kind === "linked" ? { linkedRoot: this.defaultRoot } : {},
+        ...this.linkedRoots.length > 0 ? { linkedRoots: this.linkedRoots } : {},
         capability: this.capability,
         ...this.audit ? { audit: this.audit } : {}
       });
@@ -1263,6 +1277,70 @@ export class HeadlessDeviceRuntime {
       return hit.info;
     return { id: "", name: this.deviceName, connected: false };
   }
+  async storedId(session) {
+    const existing = this.devices.get(accountKey(session));
+    if (existing?.info.id)
+      return existing.info.id;
+    try {
+      const credential = await this.store.load(accountKey(session));
+      return credential?.deviceId ?? "";
+    } catch {
+      return "";
+    }
+  }
+  async owns(session, deviceId) {
+    if (!deviceId)
+      return false;
+    const existing = this.devices.get(accountKey(session));
+    if (existing?.info.id === deviceId)
+      return true;
+    return (await this.storedId(session)) === deviceId;
+  }
+  bindWorkspace(session, jamId, root) {
+    const device = this.devices.get(accountKey(session));
+    device?.bindWorkspace(jamId, root);
+  }
+  async linkedWorkspacesFor(session, jwt, signal) {
+    const entries = new Map();
+    const add = (rawRoot, repos) => {
+      if (typeof rawRoot !== "string" || !rawRoot.trim())
+        return;
+      const root = path.resolve(rawRoot);
+      const key = process.platform === "win32" ? root.toLowerCase() : root;
+      let entry = entries.get(key);
+      if (!entry) {
+        entry = { root, repos: [] };
+        entries.set(key, entry);
+      }
+      for (const repo of repos ?? []) {
+        if (typeof repo === "string" && repo && !entry.repos.includes(repo))
+          entry.repos.push(repo);
+      }
+    };
+    for (const entry of linkedWorkspaces(this.workspace))
+      add(entry.root, entry.repos);
+    if (typeof this.app.listDeviceWorkspaces === "function") {
+      try {
+        const devices = await this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId);
+        for (const device of devices) {
+          for (const workspace of device.workspaces ?? []) {
+            if (fs.existsSync(workspace.root))
+              add(workspace.root, workspace.repos);
+          }
+        }
+      } catch (error) {
+        this.logger?.warn("capy device workspaces probe failed", { message: errorText(error) });
+      }
+    }
+    return [...entries.values()].map(({ root, repos }) => ({
+      root,
+      repos,
+      dirty: false,
+      insertions: 0,
+      deletions: 0,
+      missing: !fs.existsSync(root)
+    }));
+  }
   close() {
     this.closed = true;
     for (const device of this.pendingDevices)
@@ -1336,7 +1414,8 @@ export class HeadlessDeviceRuntime {
     };
     let device;
     try {
-      device = await this.connect(credential, signal, probeSuspended);
+      const workspaces = await this.linkedWorkspacesFor(session, jwt, signal);
+      device = await this.connect(credential, signal, probeSuspended, workspaces);
     } catch (error) {
       if (isAccountSuspended(error)) {
         this.noteSuspended(session);
@@ -1387,7 +1466,7 @@ export class HeadlessDeviceRuntime {
   infoOf(device) {
     return device.info;
   }
-  async connect(credential, signal, probeSuspended) {
+  async connect(credential, signal, probeSuspended, workspaces) {
     let lastError = null;
     let probed = false;
     for (let attempt = 1;attempt <= 3; attempt += 1) {
@@ -1395,6 +1474,7 @@ export class HeadlessDeviceRuntime {
         credential,
         capability: this.capability,
         ...this.workspace ? { workspace: this.workspace } : {},
+        ...Array.isArray(workspaces) ? { workspaces } : {},
         ...this.WebSocketImpl ? { WebSocketImpl: this.WebSocketImpl } : {},
         ...this.hardware ? { hardware: this.hardware } : {},
         ...this.logger ? { audit: (entry) => this.logger?.event("machine_audit", { ...entry }) } : {}
