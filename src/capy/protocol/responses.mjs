@@ -315,6 +315,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
   let messageId = "";
   let reasoningText = "";
   let text = "";
+  let toolText = "";
   let emittedText = false;
   const items = new Map;
 
@@ -427,7 +428,7 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
         }
         for (const [index, item] of [...items.entries()].sort((left, right) => left[0] - right[0]))
           output[index] = item;
-        const textTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(text) : 0;
+        const textTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(text + toolText) : 0;
         const reasoningTokens = usage?.estimateCompletionTokens ? usage.estimateCompletionTokens(reasoningText) : 0;
         const completionTokens = usage?.completionTokens ?? textTokens + reasoningTokens;
         push("response.completed", {
@@ -514,6 +515,44 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
           }
           continue;
         }
+        if (event.type === "tool") {
+          sendCreated();
+          const calls = Array.isArray(event.calls) ? event.calls : [];
+          for (let index = 0; index < calls.length; index += 1) {
+            const call = calls[index];
+            const outputIndex = nextIndex++;
+            const itemId = `fc_${meta.id}_${outputIndex}`;
+            const callId = `call_${meta.id}_${outputIndex}`;
+            const withId = { id: callId, name: call.name, arguments: call.arguments };
+            const item = functionCallItem(itemId, withId);
+            toolText += `${call.name}${call.arguments}`;
+            push("response.output_item.added", {
+              type: "response.output_item.added",
+              output_index: outputIndex,
+              item: functionCallItem(itemId, withId, "in_progress", ""),
+            });
+            push("response.function_call_arguments.delta", {
+              type: "response.function_call_arguments.delta",
+              item_id: itemId,
+              output_index: outputIndex,
+              delta: call.arguments,
+            });
+            push("response.function_call_arguments.done", {
+              type: "response.function_call_arguments.done",
+              item_id: itemId,
+              output_index: outputIndex,
+              arguments: call.arguments,
+            });
+            push("response.output_item.done", {
+              type: "response.output_item.done",
+              output_index: outputIndex,
+              item,
+            });
+            items.set(outputIndex, item);
+          }
+          finish();
+          return;
+        }
         if (event.type === "error") {
           fail(event.error);
           return;
@@ -540,7 +579,8 @@ export function encodeResponsesStream(events, meta, usage, onCancel) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
+      "cache-control": "no-cache, no-transform",
+      "x-accel-buffering": "no",
       connection: "keep-alive",
     },
   });
@@ -620,7 +660,8 @@ export function encodeResponsesToolStream(meta, calls, usage) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
+      "cache-control": "no-cache, no-transform",
+      "x-accel-buffering": "no",
       connection: "keep-alive",
     },
   });

@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.5 — 2026-12-23
+
+**流式首字延迟与输出清洗**
+
+- 带工具嗅探时 `reasoning` 事件立即产出，不再等正文或工具判定；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；工具调用在 reasoning 之后以 `tool` 事件进入同一 SSE 流（Chat Completions 发 `tool_calls`，Responses 发 `function_call` 输出项）。
+- 清洗模型把 `message_user` 用工具桥 JSON 信封输出的情况：正文已输出则丢弃信封，只有信封则还原其中的 `state: "final"` 文本；工具提示词明确禁止把 `message_user` 放进 JSON 信封。
+- 新建线程时 realtime 连接与 `getJam` 检查并行启动；登录/模型列表时后台预热模型目录；SSE 响应带 `cache-control: no-cache, no-transform` 与 `x-accel-buffering: no`。
+- 机器工具拒绝消息带上当前模式、允许的文件工具列表和「不要重试」提示，避免模型反复重试被禁用的 `bash`。
+
 ## 0.2.4 — 2026-12-23
 
 **机器工具默认开启全部特性**

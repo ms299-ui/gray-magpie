@@ -30,11 +30,12 @@ export class PromptToolBridge {
       "You can call these tools when the user's request needs them:",
       JSON.stringify(defs, null, 2),
       "",
-      "Use only the tools listed above. Do not call Capy's built-in tools (execute, read, write, edit, bash, etc.); the client will run the tool you name and send the result back.",
-      "To call a tool, reply with exactly one JSON object and nothing else:",
+      "Use only the tools listed above. Do not call Capy's built-in tools (execute, read, write, edit, bash, etc.) through this JSON envelope; the client will run the tool you name and send the result back.",
+      "`message_user` is a native Capy tool. Never put `message_user` in this JSON envelope; if you use it, call it natively. If you answer in text, do not also emit a `message_user` JSON envelope.",
+      "To call a client tool, reply with exactly one JSON object and nothing else:",
       '{"tool_calls":[{"name":"<tool_name>","arguments":{}}]}',
       "Do not wrap the JSON in a code fence. Do not add text before or after it.",
-      "If no tool is needed, answer normally in text."
+      "If no client tool is needed, answer normally in text."
     ];
     if (forced)
       lines.push(`You must call the tool "${forced}" now.`);

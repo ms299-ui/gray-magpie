@@ -34,17 +34,17 @@ export function refusalFor(handler, capability) {
   if (UNIMPLEMENTED_HANDLERS.includes(name))
     return unavailableMessage(name);
   if (capability === "off") {
-    return `所有机器工具已禁用（${MACHINE_TOOLS_ENV}=off，重启后生效）`;
+    return `所有机器工具已禁用（${MACHINE_TOOLS_ENV}=off，重启后生效）。不要重试任何机器工具；请直接告知用户当前无法执行工具。`;
   }
   if (FULL_ONLY_HANDLERS.includes(name) && capability !== "full") {
-    return `命令执行已禁用；需要时设 ${MACHINE_TOOLS_ENV}=full 并重启`;
+    return `命令执行已禁用（当前 ${MACHINE_TOOLS_ENV}=files，仅允许文件工具：${FILE_HANDLERS.join("、")}）。不要重试 bash；请改用文件工具，或告知用户设置 ${MACHINE_TOOLS_ENV}=full 并重启。`;
   }
   if (!allowedHandlers(capability).has(name))
     return unavailableMessage(name);
   return null;
 }
 function unavailableMessage(handler) {
-  return `无头设备未实现 ${handler}；浏览器/computer 等工具不会执行。`;
+  return `无头设备未实现 ${handler}；不要重试该工具；浏览器/computer 等工具不会执行。`;
 }
 export function shouldWarnFull(capability) {
   return capability === "full";

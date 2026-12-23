@@ -206,7 +206,8 @@ export function encodeToolCallStream(meta, calls, usage) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
+      "cache-control": "no-cache, no-transform",
+      "x-accel-buffering": "no",
       connection: "keep-alive"
     }
   });
@@ -270,6 +271,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
   let roleSent = false;
   let emitted = false;
   let text = "";
+  let toolText = "";
   const stream = new ReadableStream({
     async pull(controller) {
       if (closed)
@@ -292,7 +294,7 @@ export function encodeChatStream(events, meta, usage, onCancel) {
         if (usage) {
           push(encodeUsageChunk(meta, {
             promptTokens: usage.promptTokens,
-            completionTokens: usage.estimateCompletionTokens(text)
+            completionTokens: usage.estimateCompletionTokens(text + toolText)
           }));
         }
         push(SSE_DONE);
@@ -345,6 +347,37 @@ export function encodeChatStream(events, meta, usage, onCancel) {
           }
           continue;
         }
+        if (event.type === "tool") {
+          sendRole();
+          const calls = Array.isArray(event.calls) ? event.calls : [];
+          if (calls.length > 0) {
+            const mapped = calls.map((call, index) => ({
+              id: `call_${meta.id}_${index}`,
+              name: call.name,
+              arguments: call.arguments,
+            }));
+            toolText += mapped.map((call) => `${call.name}${call.arguments}`).join("");
+            push(encodeChunk(meta, {
+              tool_calls: mapped.map((call, index) => ({
+                index,
+                id: call.id,
+                type: "function",
+                function: { name: call.name, arguments: call.arguments }
+              }))
+            }));
+          }
+          push(encodeChunk(meta, {}, "tool_calls"));
+          if (usage) {
+            push(encodeUsageChunk(meta, {
+              promptTokens: usage.promptTokens,
+              completionTokens: usage.estimateCompletionTokens(text + toolText)
+            }));
+          }
+          push(SSE_DONE);
+          closed = true;
+          controller.close();
+          return;
+        }
         if (event.type === "error") {
           fail(event.error);
           return;
@@ -371,7 +404,8 @@ export function encodeChatStream(events, meta, usage, onCancel) {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
+      "cache-control": "no-cache, no-transform",
+      "x-accel-buffering": "no",
       connection: "keep-alive"
     }
   });

@@ -15,7 +15,7 @@ import {
 } from "../src/capy/protocol/openai.mjs"
 import { buildPrompt, escapeForPrompt } from "../src/capy/domain/chat.mjs"
 import { PromptToolBridge, parseToolCalls } from "../src/capy/application/tools.mjs"
-import { sniffToolPrefix } from "../src/capy/application/tool-sniff.mjs"
+import { sanitizeMessageUserStream, sniffToolPrefix, sniffToolStream } from "../src/capy/application/tool-sniff.mjs"
 import { collectAttachments } from "../src/capy/application/attachments.mjs"
 import { PublicSseNormalizer } from "../src/capy/application/stream.mjs"
 import { ChatUseCase } from "../src/capy/application/chat.mjs"
@@ -182,6 +182,8 @@ test("PromptToolBridge / parseToolCalls：只接受严格信封与白名单工�
   assert.match(instruction, /"name": "read"/)
   assert.match(instruction, /tool_calls/)
   assert.match(instruction, /Do not call Capy's built-in tools/)
+  assert.match(instruction, /message_user/)
+  assert.match(instruction, /Never put `message_user` in this JSON envelope/)
   assert.equal(bridge.instruction(tools, "none"), "")
   assert.deepEqual(parseToolCalls('{"tool_calls":[{"name":"read","arguments":{"path":"a"}}]}', ["read"]), {
     calls: [{ name: "read", arguments: '{"path":"a"}' }],
@@ -239,6 +241,116 @@ test("sniffToolPrefix：文本流直接透传，工具 JSON 流识别为 tool", 
   for await (const event of reasoningText.events) reasoningEvents.push(event)
   assert.deepEqual(reasoningEvents[0], { type: "reasoning", text: "先想" })
   assert.deepEqual(reasoningEvents[1], { type: "delta", text: "答案" })
+})
+
+test("sniffToolStream：reasoning 立即产出，不等正文", async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  async function* source() {
+    yield { type: "reasoning", text: "先想" }
+    await gate
+    yield { type: "delta", text: "答案" }
+    yield { type: "done" }
+  }
+  const iterator = sniffToolStream(source(), ["read"])[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.deepEqual(first.value, { type: "reasoning", text: "先想" })
+  release()
+  assert.deepEqual((await iterator.next()).value, { type: "delta", text: "答案" })
+  assert.deepEqual((await iterator.next()).value, { type: "done" })
+  assert.equal((await iterator.next()).done, true)
+})
+
+test("sniffToolStream：非工具 JSON 文本立即透传，不等到对象闭合", async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  async function* source() {
+    yield { type: "delta", text: '{"answer":' }
+    await gate
+    yield { type: "delta", text: '"hi"}' }
+    yield { type: "done" }
+  }
+  const iterator = sniffToolStream(source(), ["read"])[Symbol.asyncIterator]()
+  assert.deepEqual((await iterator.next()).value, { type: "delta", text: '{"answer":' })
+  release()
+  assert.deepEqual((await iterator.next()).value, { type: "delta", text: '"hi"}' })
+  assert.deepEqual((await iterator.next()).value, { type: "done" })
+})
+
+test("sniffToolStream：reasoning 后识别工具调用", async () => {
+  const events = []
+  for await (const event of sniffToolStream(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "delta", text: '{"tool_calls":[{"name":"read","arguments":{"path":"a"}}]}' },
+    { type: "done" },
+  ]), ["read"])) events.push(event)
+  assert.deepEqual(events[0], { type: "reasoning", text: "先想" })
+  assert.equal(events[1].type, "tool")
+  assert.deepEqual(events[1].calls, [{ name: "read", arguments: '{"path":"a"}' }])
+})
+
+test("sanitizeMessageUserStream：去掉正文后的 message_user 信封，不重复正文", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案" } }] })
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "delta", text: "答案" },
+    { type: "delta", text: envelope },
+    { type: "done" },
+  ]))) events.push(event)
+  assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), "答案")
+  assert.equal(events.at(-1).type, "done")
+})
+
+test("sanitizeMessageUserStream：正文后连续两个 message_user 信封都丢弃", async () => {
+  const first = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案" } }] })
+  const second = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "答案（纯文本）" } }] })
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "delta", text: `答案${first}${second}` },
+    { type: "done" },
+  ]))) events.push(event)
+  assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), "答案")
+})
+
+test("sanitizeMessageUserStream：只有 message_user 信封时还原正文", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "message_user", arguments: { state: "final", text: "只有信封" } }] })
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "delta", text: envelope },
+    { type: "done" },
+  ]))) events.push(event)
+  assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), "只有信封")
+})
+
+test("sanitizeMessageUserStream：客户端工具信封原样保留", async () => {
+  const envelope = JSON.stringify({ tool_calls: [{ name: "read", arguments: { path: "a" } }] })
+  const events = []
+  for await (const event of sanitizeMessageUserStream(eventsOf([
+    { type: "delta", text: envelope },
+    { type: "done" },
+  ]))) events.push(event)
+  assert.equal(events.filter((event) => event.type === "delta").map((event) => event.text).join(""), envelope)
+})
+
+test("encodeChatStream：tool 事件输出 tool_calls 与 finish_reason=tool_calls", async () => {
+  const meta = { id: "chatcmpl-1", model: "m", created: 123 }
+  const response = encodeChatStream(eventsOf([
+    { type: "reasoning", text: "先想" },
+    { type: "tool", calls: [{ name: "read", arguments: '{"path":"a"}' }] },
+  ]), meta, { promptTokens: 2, estimateCompletionTokens: (text) => text.length })
+  const frames = parseSse(await response.text())
+  const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame))
+  assert.equal(chunks[0].choices[0].delta.role, "assistant")
+  assert.equal(chunks[1].choices[0].delta.reasoning_content, "先想")
+  assert.equal(chunks[2].choices[0].delta.tool_calls[0].function.name, "read")
+  assert.equal(chunks[3].choices[0].finish_reason, "tool_calls")
+  assert.equal(frames.at(-1), "[DONE]")
+})
+
+test("SSE 响应带 x-accel-buffering: no", () => {
+  const response = encodeChatStream(eventsOf([{ type: "done" }]), { id: "x", model: "m", created: 1 })
+  assert.equal(response.headers.get("x-accel-buffering"), "no")
+  assert.match(response.headers.get("cache-control") ?? "", /no-transform/)
 })
 
 test("collectAttachments：data URL / 裸 base64 上传，SSRF 地址被拒绝", async () => {
@@ -840,6 +952,50 @@ test("ChatUseCase：realtime 优先，reasoning 与 text-delta 直接产出且�
   assert.equal(calls.realtime[0].token, "jwt")
   assert.equal(calls.realtime[0].jamId, "jam_1")
   assert.equal(typeof calls.realtime[0].refreshToken, "function")
+})
+
+test("ChatUseCase：realtime 连接与 getJam 并行启动", async () => {
+  let releaseGetJam
+  const getJamGate = new Promise((resolve) => { releaseGetJam = resolve })
+  let realtimeStarted = false
+  const session = {
+    accountId: "tester@example.com",
+    uid: "user_1",
+    orgId: "org_1",
+    clientId: "0123456789abcdef0123456789abcdef",
+    accessToken: "capy_test",
+    clerk: { clientJwt: "client-jwt", sessionId: "sess_1" },
+    source: "cookie",
+  }
+  const app = {
+    async sessionJwt() { return "jwt" },
+    async createJam() { return { id: "jam_1", primaryMachine: { kind: "device" } } },
+    async getJam() { await getJamGate; return { id: "jam_1", status: "running" } },
+    async getJamEvents() { return [] },
+    async interruptJam() {},
+  }
+  const publicApi = { async* streamThread() { throw new Error("should not fall back") } }
+  const realtime = {
+    async* stream() {
+      realtimeStarted = true
+      yield { type: "delta", text: "hi" }
+      yield { type: "done" }
+    },
+  }
+  const device = { async ensure() { return { id: "device_1" } } }
+  const ids = { ulid: () => "01J00000000000000000000000", uuid: () => "uuid-1" }
+  const clock = { now: () => 1_700_000_000_000 }
+  const chat = new ChatUseCase({ app, publicApi, device, ids, clock, tools: new PromptToolBridge(), toolsEnabled: true, realtime })
+  const iterator = chat.stream(session, {
+    model: "m",
+    messages: [{ role: "user", content: "hi" }],
+  }, { modelId: "m" })[Symbol.asyncIterator]()
+  const first = iterator.next()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(realtimeStarted, true)
+  releaseGetJam()
+  assert.deepEqual((await first).value, { type: "delta", text: "hi" })
+  assert.deepEqual((await iterator.next()).value, { type: "done" })
 })
 
 test("ChatUseCase：realtime 连接失败且未产出文本时回退公共 SSE", async () => {
