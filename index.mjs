@@ -80,6 +80,7 @@ const PROVIDER_NAME = "Capy Desktop 助手"
 const BASE = "https://api.capy.ai/api/v1"
 const SDK = "@ai-sdk/openai-compatible"
 const REFRESH_LEAD_MS = 24 * 3600_000
+const PREWARM_INTERVAL_MS = 60_000
 const MAX_CONCURRENCY = 2
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 const SESSION_HEADER = "x-capy-session"
@@ -378,8 +379,13 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
     }
   }
 
-  function prewarm(session) {
+  const prewarmedAt = new Map()
+  function prewarm(session, { force = false } = {}) {
     if (prewarmAbort.signal.aborted) return
+    const key = accountKey(session)
+    const now = clock.now()
+    if (!force && now - (prewarmedAt.get(key) ?? 0) < PREWARM_INTERVAL_MS) return
+    prewarmedAt.set(key, now)
     void catalog.load(session.accessToken, prewarmAbort.signal).catch(() => {})
     if (!prewarmDevice || deviceIdOverride) return
     void device.ensure(session, prewarmAbort.signal).catch(() => {})
@@ -392,7 +398,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
   async function complete(credential) {
     const session = await login.complete(credential)
     workspaceResolver.clear()
-    prewarm(session)
+    prewarm(session, { force: true })
     return authRecordOf(session)
   }
 
@@ -547,7 +553,7 @@ export const CapyAuthPlugin = async (_ctx = {}, _options = {}) => {
               try {
                 await publicApi.listModels(session.accessToken)
                 workspaceResolver.clear()
-                prewarm(session)
+                prewarm(session, { force: true })
                 return authRefreshOf(session, { expires: Date.now() + 7 * 24 * 3600_000 })
               } catch (error) {
                 if (!isAuthError(error)) return undefined

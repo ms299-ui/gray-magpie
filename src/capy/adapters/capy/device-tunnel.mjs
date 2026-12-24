@@ -12,6 +12,7 @@ import { FALLBACK_DESKTOP_VERSION, UA } from "./client-version.mjs";
 import { CONTRACT_VERSION, DEVICE_TUNNEL } from "./endpoints.mjs";
 import { machineCapabilityOf, refusalFor, shouldWarnFull } from "./machine-capability.mjs";
 import { JamRootRegistry, confine, jamIdOf, resolveMachineRoot } from "./machine-path.mjs";
+import { applyHunks, parsePatch } from "./patch-apply.mjs";
 const HEADLESS_NAME = "magpie-headless";
 const READY_TIMEOUT_MS = 15000;
 const CONNECT_POLL_MS = 400;
@@ -766,6 +767,62 @@ export async function machineResult(handler, params, context) {
     } catch (error) {
       return fileFailure(error);
     }
+  }
+  if (handler === "apply_patch") {
+    const patchText = String(params.patchText ?? params.patch ?? params.diff ?? "");
+    const ops = parsePatch(patchText);
+    if (ops.length === 0)
+      return fail("MachineServer.FileError", "patch is empty");
+    const added = [];
+    const modified = [];
+    const deleted = [];
+    const moved = [];
+    for (const op of ops) {
+      const confined = confineOrRefuse(ctx.root, op.path, { denySymlinkTarget: true });
+      if ("status" in confined)
+        return confined;
+      const file = confined.real;
+      try {
+        if (op.kind === "add") {
+          if (fs.existsSync(file))
+            return fail("MachineServer.FileError", `file already exists: ${op.path}`);
+          fs.mkdirSync(path.dirname(file), { recursive: true, mode: 448 });
+          writeFileSafely(file, op.lines.length > 0 ? `${op.lines.join("\n")}\n` : "");
+          added.push(op.path);
+          continue;
+        }
+        if (op.kind === "delete") {
+          if (!fs.existsSync(file))
+            return fail("MachineServer.FileError", `not-found: ${op.path}`);
+          fs.unlinkSync(file);
+          deleted.push(op.path);
+          continue;
+        }
+        if (!fs.existsSync(file))
+          return fail("MachineServer.FileError", `not-found: ${op.path}`);
+        const size = sizeOf(file) ?? 0;
+        if (size > MAX_READ_BYTES)
+          return fail("MachineServer.FileError", `file too large: ${size} bytes`);
+        const next = applyHunks(fs.readFileSync(file, "utf8"), op.hunks);
+        if (next === null)
+          return fail("MachineServer.FileError", `patch context not found in ${op.path}`);
+        if (op.moveTo) {
+          const target = confineOrRefuse(ctx.root, op.moveTo, { denySymlinkTarget: true });
+          if ("status" in target)
+            return target;
+          fs.mkdirSync(path.dirname(target.real), { recursive: true, mode: 448 });
+          writeFileSafely(target.real, next);
+          fs.unlinkSync(file);
+          moved.push({ from: op.path, to: op.moveTo });
+        } else {
+          writeFileSafely(file, next);
+        }
+        modified.push(op.path);
+      } catch (error) {
+        return fileFailure(error);
+      }
+    }
+    return ok({ kind: "apply_patch", added, modified, deleted, moved, isError: false });
   }
   if (handler === "file_read") {
     const confined = confineOrRefuse(ctx.root, params.path);

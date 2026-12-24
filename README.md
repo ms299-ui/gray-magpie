@@ -11,7 +11,7 @@
 静态模型        62 条快照 + 2 条免费广告模型
 协议对齐        UA 0.13.1、完整五项 client features、32-hex client id、IANA 时区
 设备隧道        hello 使用 desktop 0.13.1 + desktop:true + installId
-安全            默认 full 机器工具（可用 files/off 限制）、SSRF 防护、DPAPI、路径约束、日志脱敏
+安全            默认 files 机器工具（只允许文件类，禁用 bash；可用 full/off 调整）、SSRF 防护、DPAPI、路径约束、日志脱敏
 ```
 
 ---
@@ -28,7 +28,7 @@
 - **账号暂停识别与退避** —— 识别 Capy 的 `capy/AccountSuspended`（App 层 403）：明确提示登录仍有效但账号被暂停，不标成登录失效；设备隧道被拒时先探测 `/app/me`，确认暂停后不重新配对，并按账号退避 60 秒再试。
 - **OpenAI 兼容层** —— `/models`、`/chat/completions`、`/responses`、原生 SSE 归一化、工具调用前缀嗅探与严格 JSON 信封、图片/PDF 附件上传、请求体 2MB 上限。流式工具调用在 reasoning 之后以 `tool_calls`/`function_call` 输出；非工具 JSON 文本在首键不是 `tool_calls` 时立即透传；SSE 响应带 `x-accel-buffering: no` 与 `no-transform`，避免中间层缓冲首字。`/responses` 支持字符串/数组 `input`、`instructions`、`function` 工具与 `tool_choice`、`reasoning.effort`、`previous_response_id`、`conversation`/`metadata`/`prompt_cache_key` 会话键；非流式返回 `response` 对象，流式输出 `response.created`/`response.output_text.delta`/`response.reasoning_summary_text.delta`/`response.function_call_arguments.delta`/`response.completed` 等事件，工具调用映射为 `function_call` 输出项。工具桥把请求里的工具定义拼进提示词，并明确要求模型只使用这些工具、不直接调用 Capy 内置工具（即使客户端工具同名也走 JSON 信封；`message_user` 是唯一允许原生调用的 Capy 工具）；提示词禁止把 `message_user` 放进 JSON 信封，流式路径还会清洗正文后的 `message_user` 信封（正文已输出则丢弃，只有信封则还原 `state: "final"` 文本），避免 JSON 混进最终回答。请求侧也会在发给 Capy 前清洗 assistant 历史里的 `message_user` 信封（只清 assistant 文本，保留 `toolCalls` 与非文本 part），避免旧历史把坏格式带回 prompt。模型返回 JSON 信封后由 opencode/magpie 执行，权限、MCP、子代理与技能管理仍走客户端。模型调用 Capy 原生设备工具时，插件走 hold/settle 工具桥：无头设备隧道挂起 `/v1/invocations`，按客户端声明的工具名/别名/关键词/`execute` 兜底映射成 `tool_calls` 返回（`bash`/`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`mcp_call` 参数按客户端 schema 映射）；下一轮客户端回传 `role: tool` 结果后，插件把结果整形为 Capy 设备 handler 的真实 schema 并回填给挂起的调用，同一个 jam 继续执行，不再 `interrupt` 线程或丢弃复用绑定。`tool_choice=none`、指定工具不匹配、`parallel_tool_calls=false` 的第二个调用、缺少必需参数或客户端未声明可承接工具时返回明确的失败结果；等待超时自动失败 pending、保留线程映射并 `interrupt`（重试复用同一 jam）。`execute` 仍是云端工具，其内部 `tools.capy.bash` 等设备调用会被 hold 并映射到客户端声明的 `execute` 代码（`tools.capy.*` 改写为客户端 `tools.*`）；非设备工具（如 `wait`/`websearch`）保留延迟回退转换并遵守 `tool_choice`。工具桥请求期间无头设备隧道会拒绝该线程未声明的原生机器工具（`worktree_ensure`/`worktree_list` 除外），并返回要求改用客户端工具的提示。
 - **额度与目录** —— 余额、Token、无头设备三条额度窗口；登录后跟随 Capy 账号目录上下架；免费模型只按厂商声明。
-- **机器工具与安全边界** —— 机器工具默认 `full`（启用 `bash` 等全部特性）；需要限制时设 `MAGPIE_CAPY_MACHINE_TOOLS=files` 只允许文件类，或 `off` 全部禁用。被禁用的工具会返回带当前模式、允许工具列表和「不要重试」提示的拒绝消息，避免模型反复重试。附件 URL SSRF 防护；设备 token 在 Windows 用 DPAPI 加密；路径约束防符号链接与 Windows UNC/设备路径逃逸；日志与错误脱敏。
+- **机器工具与安全边界** —— 机器工具默认 `files`（只允许文件类：`read`/`write`/`edit`/`apply_patch`/`file_read`/`file_write`/`worktree_*`，禁用 `bash`）；需要全部特性时设 `MAGPIE_CAPY_MACHINE_TOOLS=full`，或 `off` 全部禁用。被禁用的工具会返回带当前模式、允许工具列表和「不要重试」提示的拒绝消息，避免模型反复重试。附件 URL SSRF 防护；设备 token 在 Windows 用 DPAPI 加密；路径约束防符号链接与 Windows UNC/设备路径逃逸；日志与错误脱敏。
 - **无每日签到** —— Capy 没有签到活动，`checkin` 返回 `inactive`。
 
 ---
@@ -124,12 +124,13 @@ npm pack --dry-run
 | `MAGPIE_CAPY_PREWARM_DEVICE` | `1`（默认，登录/刷新/模型列表时后台预热设备隧道）/ `0`（关闭） |
 | `MAGPIE_CAPY_PROXY` | 代理 URL；`off` 禁用 |
 | `MAGPIE_CAPY_PROXY_FALLBACK` | `direct` 允许代理失败时直连兜底 |
-| `MAGPIE_CAPY_MACHINE_TOOLS` | `full`（默认，启用全部）/ `files`（仅文件类）/ `off`（全部禁用） |
+| `MAGPIE_CAPY_MACHINE_TOOLS` | `files`（默认，仅文件类）/ `full`（启用全部，含 bash）/ `off`（全部禁用） |
 | `MAGPIE_CAPY_STATE_DIR` | 设备状态目录 |
 | `MAGPIE_CAPY_DEVICE_NAME` | 设备显示名 |
 | `MAGPIE_CAPY_WORKTREE_BASE` | 无头设备 worktree 根目录 |
 | `MAGPIE_CAPY_BROWSER` | 浏览器登录使用的浏览器可执行文件 |
 | `MAGPIE_CAPY_BASH` | `bash` 机器工具使用的 shell |
+| `MAGPIE_CAPY_TIMEZONE` | 覆盖 `x-capy-client-timezone` / `x-capy-timezone` 请求头（默认取系统时区；服务器时区是 UTC 时建议设成你真实所在时区，如 `Asia/Shanghai`） |
 
 ---
 
@@ -143,7 +144,7 @@ npm pack --dry-run
 
 **为什么提示“Capy 账号已被暂停（capy/AccountSuspended）”？** 这是 Capy 服务端对账号的限制，不是登录失效：Clerk 登录和 JWT 换票仍可能有效，但 App 接口与设备隧道会返回 403。插件会停止重新配对并退避 60 秒；请到 capy.ai 查看提示或走申诉渠道，恢复后无需改配置。
 
-**为什么 `bash` 工具不可用？** 默认已启用 `full`（含 `bash`）；如果被禁用，检查是否设置了 `MAGPIE_CAPY_MACHINE_TOOLS=files` 或 `off`。`full` 会允许远端下发任意 shell 命令，请自行评估风险。
+**为什么 `bash` 工具不可用？** 默认是 `files`（只允许文件类，禁用 `bash`）；需要 `bash` 时设 `MAGPIE_CAPY_MACHINE_TOOLS=full` 并重启。`full` 会允许远端下发任意 shell 命令，请自行评估风险。
 
 **为什么模型列表和 Capy 网页不一样？** 未登录或目录拉取失败时使用 62 条静态快照 + 2 条免费广告模型；登录后跟随账号实际目录。
 

@@ -99,6 +99,9 @@ export function clientTimezone() {
 }
 
 function timezone() {
+  const override = String(process.env.MAGPIE_CAPY_TIMEZONE ?? "").trim();
+  if (override)
+    return override;
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {

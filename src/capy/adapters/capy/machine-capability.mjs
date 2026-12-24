@@ -1,4 +1,4 @@
-export const DEFAULT_MACHINE_CAPABILITY = "full";
+export const DEFAULT_MACHINE_CAPABILITY = "files";
 export const MACHINE_TOOLS_ENV = "MAGPIE_CAPY_MACHINE_TOOLS";
 const FILE_HANDLERS = [
   "worktree_ensure",
@@ -7,6 +7,7 @@ const FILE_HANDLERS = [
   "file_read",
   "write",
   "edit",
+  "apply_patch",
   "file_write"
 ];
 const UNIMPLEMENTED_HANDLERS = ["bash_output", "volume_landed", "volume_probe"];

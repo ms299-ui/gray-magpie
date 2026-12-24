@@ -5,7 +5,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -74,12 +74,12 @@ function tempDir() {
   return mkdtempSync(join(tmpdir(), "magpie-capy-test-"))
 }
 
-test("机器工具能力：默认 full，files 只允许文件类，off 全部禁用", () => {
-  assert.equal(machineCapabilityOf({}), "full")
+test("机器工具能力：默认 files 只允许文件类，full 启用全部，off 全部禁用", () => {
+  assert.equal(machineCapabilityOf({}), "files")
   assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "full" }), "full")
   assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "files" }), "files")
   assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "off" }), "off")
-  assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "weird" }), "full")
+  assert.equal(machineCapabilityOf({ MAGPIE_CAPY_MACHINE_TOOLS: "weird" }), "files")
   assert.equal(shouldWarnFull("full"), true)
   assert.equal(shouldWarnFull("files"), false)
   assert.equal(refusalFor("read", "files"), null)
@@ -90,6 +90,8 @@ test("机器工具能力：默认 full，files 只允许文件类，off 全部�
   assert.match(refusalFor("read", "off"), /已禁用/)
   assert.match(refusalFor("read", "off"), /不要重试任何机器工具/)
   assert.equal(allowedHandlers("files").has("bash"), false)
+  assert.equal(allowedHandlers("files").has("apply_patch"), true)
+  assert.equal(refusalFor("apply_patch", "files"), null)
   assert.equal(allowedHandlers("full").has("bash"), true)
   assert.equal(allowedHandlers("off").size, 0)
 })
@@ -189,6 +191,60 @@ test("machineResult：worktree_ensure/read/write/edit/file_read/file_write 与�
     const list = await machineResult("worktree_list", {}, { base, root, capability: "files" })
     assert.equal(list.status, "succeeded")
     assert.ok(list.result.entries.some((entry) => entry.name === "repo"))
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("machineResult：apply_patch 支持 Add/Update/Delete/Move，并拒绝越界与找不到上下文", async () => {
+  const base = tempDir()
+  try {
+    const root = base
+    const added = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Add File: src/a.txt\n+hello\n+world\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(added.status, "succeeded")
+    assert.deepEqual(added.result.added, ["src/a.txt"])
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "hello\nworld\n")
+
+    const updated = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Update File: src/a.txt\n@@\n hello\n-world\n+capy\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(updated.status, "succeeded")
+    assert.deepEqual(updated.result.modified, ["src/a.txt"])
+    assert.equal(readFileSync(join(root, "src/a.txt"), "utf8"), "hello\ncapy\n")
+
+    const moved = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Update File: src/a.txt\n*** Move to: src/b.txt\n@@\n-hello\n+hi\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(moved.status, "succeeded")
+    assert.deepEqual(moved.result.moved, [{ from: "src/a.txt", to: "src/b.txt" }])
+    assert.equal(readFileSync(join(root, "src/b.txt"), "utf8"), "hi\ncapy\n")
+
+    const deleted = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Delete File: src/b.txt\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(deleted.status, "succeeded")
+    assert.deepEqual(deleted.result.deleted, ["src/b.txt"])
+
+    const escape = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(escape.status, "failed")
+    assert.equal(escape.error.code, "MachineServer.Refused")
+
+    writeFileSync(join(root, "c.txt"), "one\ntwo\n", "utf8")
+    const mismatch = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Update File: c.txt\n@@\n-nope\n+x\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(mismatch.status, "failed")
+    assert.match(mismatch.error.message, /patch context not found/)
+
+    const missing = await machineResult("apply_patch", {
+      patchText: "*** Begin Patch\n*** Update File: missing.txt\n@@\n-a\n+b\n*** End Patch",
+    }, { base, root, capability: "files" })
+    assert.equal(missing.status, "failed")
+    assert.match(missing.error.message, /not-found/)
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

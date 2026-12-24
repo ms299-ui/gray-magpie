@@ -8,6 +8,7 @@ export class WorkspaceResolver {
   app;
   clock;
   cache = new Map;
+  inflight = new Map;
   constructor(options) {
     this.app = options.app;
     this.clock = options.clock;
@@ -21,22 +22,34 @@ export class WorkspaceResolver {
     const hit = this.cache.get(key);
     if (hit && hit.expiresAt > now)
       return hit;
-    const [projects, devices] = await Promise.all([
-      typeof this.app.listProjects === "function"
-        ? this.app.listProjects(jwt, session.orgId, signal, session.clientId).catch(() => null)
-        : Promise.resolve(null),
-      typeof this.app.listDeviceWorkspaces === "function"
-        ? this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    const failed = projects === null && devices === null;
-    const value = {
-      expiresAt: now + (failed ? 5000 : CACHE_TTL_MS),
-      projects: projects ?? hit?.projects ?? [],
-      devices: devices ?? hit?.devices ?? [],
-    };
-    this.cache.set(key, value);
-    return value;
+    const pending = this.inflight.get(key);
+    if (pending)
+      return await pending;
+    const task = (async () => {
+      const [projects, devices] = await Promise.all([
+        typeof this.app.listProjects === "function"
+          ? this.app.listProjects(jwt, session.orgId, signal, session.clientId).catch(() => null)
+          : Promise.resolve(null),
+        typeof this.app.listDeviceWorkspaces === "function"
+          ? this.app.listDeviceWorkspaces(jwt, session.orgId, signal, session.clientId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const failed = projects === null && devices === null;
+      const value = {
+        expiresAt: now + (failed ? 5000 : CACHE_TTL_MS),
+        projects: projects ?? hit?.projects ?? [],
+        devices: devices ?? hit?.devices ?? [],
+      };
+      this.cache.set(key, value);
+      return value;
+    })();
+    this.inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.inflight.get(key) === task)
+        this.inflight.delete(key);
+    }
   }
   async resolve(session, jwt, workDir, signal, options = {}) {
     if (typeof workDir !== "string" || !workDir.trim())
